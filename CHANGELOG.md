@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.21.2](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.21.1...blob-indexer-api-v0.21.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **api:** keep builder windows linear when planner statistics go stale ([#357](https://github.com/a-thomas-22/blob-indexer-api/issues/357)) ([1c9d341](https://github.com/a-thomas-22/blob-indexer-api/commit/1c9d3414e9435f6feaae7b0f004cc86a42765103))
+* **build:** bump Go to 1.26.12 and otel to 1.47.0 to clear govulncheck ([#372](https://github.com/a-thomas-22/blob-indexer-api/issues/372)) ([48d07ab](https://github.com/a-thomas-22/blob-indexer-api/commit/48d07ab451d35a39f5c950dfb5fbddfb5e26b897))
+* **deps:** bump golang.org/x/net to v0.65.0 to clear Trivy image scan ([#375](https://github.com/a-thomas-22/blob-indexer-api/issues/375)) ([4b6db25](https://github.com/a-thomas-22/blob-indexer-api/commit/4b6db2563cbdfe34f7cfbc15847b82cb159263a8))
+
+
+### Dependencies
+
+* bump github.com/ethereum/go-ethereum from 1.17.5 to 1.17.11 ([#368](https://github.com/a-thomas-22/blob-indexer-api/issues/368)) ([f8c66a9](https://github.com/a-thomas-22/blob-indexer-api/commit/f8c66a96658fde8a5ef343af8261c483f5763e35))
+* bump github.com/go-chi/chi/v5 from 5.3.2 to 5.5.0 ([#363](https://github.com/a-thomas-22/blob-indexer-api/issues/363)) ([7025c3b](https://github.com/a-thomas-22/blob-indexer-api/commit/7025c3bce6b3b3c7c48e644d4d031fd0616803cc))
+* bump github.com/modelcontextprotocol/go-sdk from 1.8.0 to 1.9.1 ([#371](https://github.com/a-thomas-22/blob-indexer-api/issues/371)) ([2d89aa9](https://github.com/a-thomas-22/blob-indexer-api/commit/2d89aa9b1648f2b16b9bbaf52690c260d8f1c486))
+* bump github.com/prometheus/client_golang from 1.24.1 to 1.25.0 ([#374](https://github.com/a-thomas-22/blob-indexer-api/issues/374)) ([55f4354](https://github.com/a-thomas-22/blob-indexer-api/commit/55f435475dda7ef200f83dbbff046ca6f474f0c4))
+* bump golang.org/x/sync from 0.23.0 to 0.25.0 ([#366](https://github.com/a-thomas-22/blob-indexer-api/issues/366)) ([1a3f046](https://github.com/a-thomas-22/blob-indexer-api/commit/1a3f046998ee7ee183a49eee641c824ca348c964))
+* bump helm/kind-action from 1.15.0 to 1.15.2 ([#367](https://github.com/a-thomas-22/blob-indexer-api/issues/367)) ([32013eb](https://github.com/a-thomas-22/blob-indexer-api/commit/32013eb26887ee39552ce05a98fd8c4fe1096337))
+
 ## [0.21.1](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.21.0...blob-indexer-api-v0.21.1) (2026-09-20)
 
 
