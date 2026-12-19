@@ -17,7 +17,6 @@ func TestChainConfigForID_KnownChains(t *testing.T) {
 	}{
 		{"mainnet", 1, params.MainnetChainConfig},
 		{"sepolia", 11155111, params.SepoliaChainConfig},
-		{"holesky", 17000, params.HoleskyChainConfig},
 		{"hoodi", 560048, params.HoodiChainConfig},
 	}
 	for _, tt := range tests {
@@ -30,6 +29,15 @@ func TestChainConfigForID_KnownChains(t *testing.T) {
 				t.Errorf("ChainConfigForID(%d) has nil BlobScheduleConfig", tt.chainID)
 			}
 		})
+	}
+}
+
+// Holesky was shut down and go-ethereum 1.17.11 dropped its compiled config, so
+// it now resolves like any unknown chain: synthetic baseline plus eth_config.
+func TestChainConfigForID_Holesky(t *testing.T) {
+	cfg := ChainConfigForID(17000)
+	if cfg.ChainID.Int64() != 17000 || cfg.CancunTime == nil || *cfg.CancunTime != 0 {
+		t.Errorf("ChainConfigForID(17000) should be the synthetic Cancun-at-0 config, got %+v", cfg)
 	}
 }
 
