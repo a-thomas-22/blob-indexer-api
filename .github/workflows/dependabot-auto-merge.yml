@@ -1,6 +1,10 @@
 name: Dependabot Auto-Merge
 
-on: pull_request_target
+# pull_request, not pull_request_target: GitHub refuses to start
+# pull_request_target on public repositories unless an Actions policy allows it.
+# Dependabot-triggered pull_request runs get a read-only GITHUB_TOKEN unless the
+# permissions block below raises it, which GitHub allows for Dependabot.
+on: pull_request
 
 permissions:
   contents: write
