@@ -57,8 +57,6 @@ func ChainConfigForID(chainID int) *params.ChainConfig {
 		return params.MainnetChainConfig
 	case 11155111:
 		return params.SepoliaChainConfig
-	case 17000:
-		return params.HoleskyChainConfig
 	case 560048:
 		return params.HoodiChainConfig
 	default:
