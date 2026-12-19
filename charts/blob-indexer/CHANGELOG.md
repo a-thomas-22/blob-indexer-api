@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.4](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.8.3...blob-indexer-chart-v0.8.4) (2026-12-19)
+
+
+### Bug Fixes
+
+* **helm:** update chart app version to 0.21.2 ([9abf05d](https://github.com/a-thomas-22/blob-indexer-api/commit/9abf05d1974d4a23483cbdb732289ff2fc434cb1))
+
 ## [0.8.3](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.8.2...blob-indexer-chart-v0.8.3) (2026-09-20)
 
 
