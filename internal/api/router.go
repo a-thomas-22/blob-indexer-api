@@ -470,6 +470,9 @@ func (a *API) mountPublicRoutes(r chi.Router, aggregateLimit func(http.Handler) 
 
 		// Status endpoint
 		r.Get("/status", a.GetIndexerStatus)
+
+		// Blob archive audit
+		r.Get("/archive/audit", a.GetArchiveAudit)
 	})
 }
 

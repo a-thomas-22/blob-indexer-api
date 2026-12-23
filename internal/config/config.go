@@ -162,6 +162,15 @@ type IndexerConfig struct {
 	// BuilderBackfillPause is the wait between builder backfill windows,
 	// which throttles the RPC load that walk adds alongside live indexing.
 	BuilderBackfillPause time.Duration `mapstructure:"builder_backfill_pause" yaml:"builder_backfill_pause"`
+	// ArchiveAuditURL is a bloar follower's read API including the head to
+	// audit, such as http://follower:8550/all. Every indexed blob is looked
+	// up there. Empty turns the audit off.
+	ArchiveAuditURL string `mapstructure:"archive_audit_url" yaml:"archive_audit_url"`
+	// ArchiveAuditNetwork is the network that archive holds.
+	ArchiveAuditNetwork string `mapstructure:"archive_audit_network" yaml:"archive_audit_network"`
+	// ArchiveAuditPause is the wait between audit windows, which throttles
+	// the load on the archive.
+	ArchiveAuditPause time.Duration `mapstructure:"archive_audit_pause" yaml:"archive_audit_pause"`
 }
 
 // AttributionConfig holds dynamic attribution registry configuration.
@@ -301,6 +310,9 @@ func loadConfig() (*Config, error) {
 	v.SetDefault("indexer.candidate_retention", "168h")
 	v.SetDefault("indexer.builder_backfill_enabled", true)
 	v.SetDefault("indexer.builder_backfill_pause", "250ms")
+	v.SetDefault("indexer.archive_audit_url", "")
+	v.SetDefault("indexer.archive_audit_network", "mainnet")
+	v.SetDefault("indexer.archive_audit_pause", "250ms")
 	v.SetDefault("attribution.blob_list_enabled", true)
 	v.SetDefault("attribution.blob_list_base_url", "https://github.com/tirante-dev/blob-list/releases/latest/download")
 	v.SetDefault("attribution.blob_list_refresh_interval", "1h")
@@ -559,6 +571,9 @@ func loadConfig() (*Config, error) {
 		return nil, err
 	}
 	if cfg.Indexer.BuilderBackfillPause, err = parseDuration(v, "indexer.builder_backfill_pause", "builder_backfill_pause"); err != nil {
+		return nil, err
+	}
+	if cfg.Indexer.ArchiveAuditPause, err = parseDuration(v, "indexer.archive_audit_pause", "archive_audit_pause"); err != nil {
 		return nil, err
 	}
 	if cfg.Attribution.BlobListRefreshInterval, err = parseDuration(v, "attribution.blob_list_refresh_interval", "blob_list_refresh_interval"); err != nil {

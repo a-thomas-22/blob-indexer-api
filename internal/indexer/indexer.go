@@ -256,6 +256,8 @@ type Indexer struct {
 	// rows' tx_index; fields so tests can shrink windows and waits and
 	// serve canned blocks. See builderBackfillSettings.
 	builderBackfill builderBackfillSettings
+	// archiveAudit tunes the comparison of indexed blobs with the blob archive.
+	archiveAudit archiveAuditSettings
 	// candidateSnapshotMaxLag bounds how far behind the wall clock a block
 	// may be for its pending-pool snapshot to be taken; candidateMinAge is
 	// the grace period below which a pending tx is 'too_recent' to hold the
@@ -363,6 +365,7 @@ func New(ctx context.Context, database *db.DB, ethClient *ethereum.Client, cfg *
 		streakBackfillRetryBackoff: defaultStreakBackfillRetryBackoff,
 		priorityFeeBackfill:        newPriorityFeeBackfillSettings(cfg.Indexer),
 		builderBackfill:            newBuilderBackfillSettings(cfg.Indexer),
+		archiveAudit:               newArchiveAuditSettings(cfg.Indexer, network.Name),
 		candidateSnapshotMaxLag:    durationOrDefault(cfg.Indexer.CandidateSnapshotMaxLag, defaultCandidateSnapshotMaxLag),
 		candidateMinAge:            durationOrDefault(cfg.Indexer.CandidateMinAge, defaultCandidateMinAge),
 		candidateRetention:         durationOrDefault(cfg.Indexer.CandidateRetention, defaultCandidateRetention),
@@ -653,6 +656,15 @@ func (i *Indexer) Start() error {
 		go func() {
 			defer i.wg.Done()
 			i.runPriorityFeeBackfill()
+		}()
+	}
+
+	// Compare indexed blobs with the blob archive, when one is configured.
+	if i.db != nil {
+		i.wg.Add(1)
+		go func() {
+			defer i.wg.Done()
+			i.runArchiveAudit()
 		}()
 	}
 

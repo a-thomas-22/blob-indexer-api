@@ -273,6 +273,14 @@ appConfig:
     # Pause between builder backfill windows, which throttles the RPC load
     # that walk adds next to live indexing.
     builder_backfill_pause: "250ms"
+    # Bloar follower read API, including the head, in which to look up every
+    # indexed blob (such as "http://follower:8550/all"). Results are served at
+    # /api/v1/archive/audit. Empty turns the audit off.
+    archive_audit_url: ""
+    # Network that archive holds.
+    archive_audit_network: "mainnet"
+    # Pause between audit windows, which throttles the load on the archive.
+    archive_audit_pause: "250ms"
   attribution:
     blob_list_enabled: true
     blob_list_base_url: "https://github.com/tirante-dev/blob-list/releases/latest/download"
