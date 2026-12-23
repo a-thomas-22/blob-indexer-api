@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.9.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.8.4...blob-indexer-chart-v0.9.0) (2026-12-23)
+
+
+### Features
+
+* **indexer:** audit the blob archive for missing blobs ([#377](https://github.com/a-thomas-22/blob-indexer-api/issues/377)) ([caa44cf](https://github.com/a-thomas-22/blob-indexer-api/commit/caa44cff60d419b669d79b292fc02336f3fdafc0))
+
+
+### Bug Fixes
+
+* **helm:** update chart app version to 0.22.0 ([9d15524](https://github.com/a-thomas-22/blob-indexer-api/commit/9d15524bb9d54222c14b91c8d5aacad77583a07e))
+
 ## [0.8.4](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.8.3...blob-indexer-chart-v0.8.4) (2026-12-19)
 
 
