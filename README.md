@@ -224,6 +224,12 @@ indexer:
   # live indexing.
   builder_backfill_enabled: true
   builder_backfill_pause: 250ms
+  # Look up every indexed blob in a blob archive (a bloar follower's read API,
+  # including the head, such as http://follower:8550/all) and report missing
+  # ones at /archive/audit. Resumable; empty turns it off.
+  archive_audit_url: ""
+  archive_audit_network: mainnet
+  archive_audit_pause: 250ms
 
 networks:
   - name: "mainnet"

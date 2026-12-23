@@ -60,6 +60,9 @@ data:
       candidate_retention: {{ .Values.appConfig.indexer.candidate_retention | quote }}
       builder_backfill_enabled: {{ .Values.appConfig.indexer.builder_backfill_enabled }}
       builder_backfill_pause: {{ .Values.appConfig.indexer.builder_backfill_pause | quote }}
+      archive_audit_url: {{ .Values.appConfig.indexer.archive_audit_url | quote }}
+      archive_audit_network: {{ .Values.appConfig.indexer.archive_audit_network | quote }}
+      archive_audit_pause: {{ .Values.appConfig.indexer.archive_audit_pause | quote }}
     attribution:
       blob_list_enabled: {{ .Values.appConfig.attribution.blob_list_enabled }}
       blob_list_base_url: {{ .Values.appConfig.attribution.blob_list_base_url | quote }}
