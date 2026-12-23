@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.21.2...blob-indexer-api-v0.22.0) (2026-12-23)
+
+
+### Features
+
+* **indexer:** audit the blob archive for missing blobs ([#377](https://github.com/a-thomas-22/blob-indexer-api/issues/377)) ([caa44cf](https://github.com/a-thomas-22/blob-indexer-api/commit/caa44cff60d419b669d79b292fc02336f3fdafc0))
+
 ## [0.21.2](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.21.1...blob-indexer-api-v0.21.2) (2026-12-19)
 
 
