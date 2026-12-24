@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.9.0...blob-indexer-chart-v0.10.0) (2026-12-24)
+
+
+### Features
+
+* **indexer:** backfill missing versioned hashes and audit those blobs ([#380](https://github.com/a-thomas-22/blob-indexer-api/issues/380)) ([f1e582c](https://github.com/a-thomas-22/blob-indexer-api/commit/f1e582c1fc798c2e8bd6d4711423bd0fb6d27c91))
+
+
+### Bug Fixes
+
+* **helm:** update chart app version to 0.23.0 ([d5b1a87](https://github.com/a-thomas-22/blob-indexer-api/commit/d5b1a87ef7514e90f6b942f6eae06085dde30d0f))
+
 ## [0.9.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-chart-v0.8.4...blob-indexer-chart-v0.9.0) (2026-12-23)
 
 
