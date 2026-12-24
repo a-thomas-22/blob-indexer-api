@@ -29,3 +29,23 @@ func (db *DB) ArchiveAuditBlobs(ctx context.Context, networkID int, fromBlock, t
 	}
 	return blobs, nil
 }
+
+// BlockOfEarliestBlobs returns the block that holds the last of a network's
+// count earliest blobs, or zero when it has none.
+func (db *DB) BlockOfEarliestBlobs(ctx context.Context, networkID int, count int64) (int64, error) {
+	var block int64
+	err := db.GetContext(ctx, &block, `
+		SELECT COALESCE(MAX(block_number), 0)
+		FROM (
+			SELECT block_number
+			FROM blobs
+			WHERE chain_id = $1
+			ORDER BY block_number, blob_index
+			LIMIT $2
+		) earliest
+	`, networkID, count)
+	if err != nil {
+		return 0, fmt.Errorf("failed to locate the earliest %d blobs: %w", count, err)
+	}
+	return block, nil
+}

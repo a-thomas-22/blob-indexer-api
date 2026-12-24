@@ -347,6 +347,10 @@ const (
 	// execution-layer fees; the backfill refetches their blocks and fills the
 	// fees in place, and this checkpoint lets a restart resume the walk.
 	MetadataPriorityFeeBackfillBlock = "priority_fee_backfill_block"
+	// MetadataVersionedHashBackfillBlock is the block through which every blob
+	// row is known to have a versioned hash. Rows indexed before migration
+	// 000007 have none until the backfill refetches their blocks.
+	MetadataVersionedHashBackfillBlock = "versioned_hash_backfill_block"
 	// MetadataBlockBuilderBackfillFloor is the lowest block the block builder
 	// backfill has verified: every indexed block from it up to the tip
 	// carries a block_builders row. Blocks indexed before migration 000017

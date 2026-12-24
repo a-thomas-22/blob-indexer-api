@@ -26,8 +26,8 @@ type ArchiveAuditResponse struct {
 	TotalBlobs int64 `json:"total_blobs"`
 	// CheckedBlobs is how many have been looked up in the archive so far.
 	CheckedBlobs int64 `json:"checked_blobs"`
-	// UnverifiableBlobs is how many were indexed without a versioned hash and
-	// so cannot be looked up.
+	// UnverifiableBlobs is how many had no versioned hash when the audit
+	// reached them. The count falls as hashes are backfilled and looked up.
 	UnverifiableBlobs int64 `json:"unverifiable_blobs"`
 	// MissingBlobs is how many looked-up blobs the archive does not list.
 	MissingBlobs int                         `json:"missing_blobs"`

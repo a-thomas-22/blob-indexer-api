@@ -250,6 +250,13 @@ appConfig:
     # Pause between backfill windows (2000 blocks each), which throttles the
     # RPC load the walk adds next to live indexing.
     priority_fee_backfill_pause: "250ms"
+    # Startup walk that fills versioned_hash onto blob rows indexed before that
+    # column existed, by refetching each such block and updating rows in
+    # place. Resumable and non-destructive.
+    versioned_hash_backfill_enabled: true
+    # Pause between that walk's windows and update batches, which throttles
+    # its RPC load.
+    versioned_hash_backfill_pause: "250ms"
     # How far behind the wall clock a block may be for the indexer to record
     # what its pending blob pool held when the block arrived. Older blocks
     # (historical catch-up, backfills) are stored with no snapshot instead of

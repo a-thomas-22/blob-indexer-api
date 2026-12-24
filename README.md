@@ -224,6 +224,10 @@ indexer:
   # live indexing.
   builder_backfill_enabled: true
   builder_backfill_pause: 250ms
+  # Startup walk that fills versioned hashes onto blob rows indexed before the
+  # column existed, by refetching each block. Resumable and non-destructive.
+  versioned_hash_backfill_enabled: true
+  versioned_hash_backfill_pause: 250ms
   # Look up every indexed blob in a blob archive (a bloar follower's read API,
   # including the head, such as http://follower:8550/all) and report missing
   # ones at /archive/audit. Resumable; empty turns it off.

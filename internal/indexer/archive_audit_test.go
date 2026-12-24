@@ -389,3 +389,129 @@ func TestFirstAbsentHashRequestErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveAuditRevisitsBackfilledBlobs(t *testing.T) {
+	idx, mock, _ := newArchiveAuditTestIndexer(t, 1, 3)
+	// Progress from before the end of the unverifiable range was recorded: 3
+	// blobs, which turn out to end at block 112.
+	expectAuditBounds(mock, 100, 500)
+	expectAuditState(mock, &models.ArchiveAuditState{NextBlock: 300, CheckedBlobs: 50, UnverifiableBlobs: 3})
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(testIndexerChainID, int64(3)).
+		WillReturnRows(sqlmock.NewRows([]string{"block"}).AddRow(112))
+	expectHashCheckpointRead(mock, "400")
+	expectAuditBlobs(mock, 100, 109, auditRow{101, 1}, auditRow{105, 2})
+	saved := expectAuditSave(mock)
+	if caughtUp, err := idx.archiveAuditStep(); err != nil || caughtUp {
+		t.Fatalf("caughtUp %v, err %v", caughtUp, err)
+	}
+	assertAudit(t, mock, saved, 300, 52, 1, 2)
+
+	expectAuditBounds(mock, 100, 500)
+	expectAuditState(mock, &saved.ArchiveAuditState)
+	expectHashCheckpointRead(mock, "400")
+	expectAuditBlobs(mock, 110, 112, auditRow{112, 3})
+	saved = expectAuditSave(mock)
+	if _, err := idx.archiveAuditStep(); err != nil {
+		t.Fatal(err)
+	}
+	assertAudit(t, mock, saved, 300, 53, 0, 2)
+
+	// With the range done, the audit carries on from where it was.
+	expectAuditBounds(mock, 100, 500)
+	expectAuditState(mock, &saved.ArchiveAuditState)
+	expectAuditBlobs(mock, 300, 309, auditRow{300, 1})
+	saved = expectAuditSave(mock)
+	if _, err := idx.archiveAuditStep(); err != nil {
+		t.Fatal(err)
+	}
+	assertAudit(t, mock, saved, 310, 54, 0, 2)
+}
+
+// Blobs checked the first time round can sit between the ones that were not.
+// They are looked up again without being counted or reported twice.
+func TestArchiveAuditRevisitCountsEachBlobOnce(t *testing.T) {
+	idx, mock, _ := newArchiveAuditTestIndexer(t, 1)
+	expectAuditBounds(mock, 100, 500)
+	expectAuditState(mock, &models.ArchiveAuditState{
+		NextBlock: 300, CheckedBlobs: 2, UnverifiableBlobs: 1, UnverifiableThrough: 104,
+		Missing: []models.ArchiveMissingBlob{{BlockNumber: 101, Slot: 101, VersionedHash: auditHash(2)}},
+	})
+	expectHashCheckpointRead(mock, "104")
+	expectAuditBlobs(mock, 100, 104, auditRow{100, 1}, auditRow{101, 2}, auditRow{104, 3})
+	saved := expectAuditSave(mock)
+	if _, err := idx.archiveAuditStep(); err != nil {
+		t.Fatal(err)
+	}
+	assertAudit(t, mock, saved, 300, 3, 0, 2, 3)
+}
+
+func TestArchiveAuditDoesNotWaitForTheHashBackfill(t *testing.T) {
+	idx, mock, _ := newArchiveAuditTestIndexer(t, 1)
+	expectAuditBounds(mock, 100, 500)
+	expectAuditState(mock, &models.ArchiveAuditState{NextBlock: 300, UnverifiableBlobs: 1, UnverifiableThrough: 104})
+	expectHashCheckpointRead(mock, "103")
+	expectAuditBlobs(mock, 300, 309, auditRow{300, 1}, auditRow{305, 0})
+	saved := expectAuditSave(mock)
+	if _, err := idx.archiveAuditStep(); err != nil {
+		t.Fatal(err)
+	}
+	assertAudit(t, mock, saved, 310, 1, 2)
+	if saved.UnverifiableThrough != 305 || saved.RevisitedThrough != 0 {
+		t.Fatalf("saved %+v", saved.ArchiveAuditState)
+	}
+}
+
+func TestArchiveAuditRevisitFailures(t *testing.T) {
+	boom := errors.New("boom")
+	state := &models.ArchiveAuditState{NextBlock: 300, UnverifiableBlobs: 2, UnverifiableThrough: 104}
+	for name, test := range map[string]struct {
+		expect func(sqlmock.Sqlmock)
+		state  *models.ArchiveAuditState
+	}{
+		"locating the range": {func(mock sqlmock.Sqlmock) {
+			mock.ExpectQuery("SELECT COALESCE").WillReturnError(boom)
+		}, &models.ArchiveAuditState{NextBlock: 300, UnverifiableBlobs: 2}},
+		"backfill checkpoint": {func(mock sqlmock.Sqlmock) {
+			mock.ExpectQuery("SELECT value").WillReturnError(boom)
+		}, state},
+		"listing blobs": {func(mock sqlmock.Sqlmock) {
+			expectHashCheckpointRead(mock, "400")
+			mock.ExpectQuery(regexp.QuoteMeta("FROM blobs")).WillReturnError(boom)
+		}, state},
+		"first lookup": {func(mock sqlmock.Sqlmock) {
+			expectHashCheckpointRead(mock, "400")
+			expectAuditBlobs(mock, 100, 104, auditRow{102, 1})
+		}, state},
+	} {
+		t.Run(name, func(t *testing.T) {
+			idx, mock, archive := newArchiveAuditTestIndexer(t, 1)
+			archive.answer[102] = func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) }
+			expectAuditBounds(mock, 100, 500)
+			expectAuditState(mock, test.state)
+			test.expect(mock)
+			if _, err := idx.archiveAuditStep(); err == nil {
+				t.Fatal("expected an error")
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+
+	t.Run("keeps the blocks before a failed lookup", func(t *testing.T) {
+		idx, mock, archive := newArchiveAuditTestIndexer(t, 1)
+		archive.answer[102] = func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) }
+		expectAuditBounds(mock, 100, 500)
+		expectAuditState(mock, state)
+		expectHashCheckpointRead(mock, "400")
+		expectAuditBlobs(mock, 100, 104, auditRow{100, 1}, auditRow{102, 1})
+		saved := expectAuditSave(mock)
+		if _, err := idx.archiveAuditStep(); err == nil {
+			t.Fatal("expected an error")
+		}
+		assertAudit(t, mock, saved, 300, 1, 1)
+		if saved.RevisitedThrough != 101 {
+			t.Fatalf("revisited through %d, want 101", saved.RevisitedThrough)
+		}
+	})
+}
