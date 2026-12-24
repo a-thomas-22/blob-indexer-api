@@ -251,6 +251,9 @@ type Indexer struct {
 	// onto rows indexed before they were stored; fields so tests can shrink
 	// windows and waits. See priorityFeeBackfillSettings.
 	priorityFeeBackfill priorityFeeBackfillSettings
+	// versionedHashBackfill tunes the startup walk that fills versioned hashes
+	// onto rows indexed before they were stored.
+	versionedHashBackfill versionedHashBackfillSettings
 	// builderBackfill tunes the startup walk that gives blocks indexed
 	// before migration 000017 a block_builders row and fills their blob
 	// rows' tx_index; fields so tests can shrink windows and waits and
@@ -364,6 +367,7 @@ func New(ctx context.Context, database *db.DB, ethClient *ethereum.Client, cfg *
 		streakBackfillEnabled:      true,
 		streakBackfillRetryBackoff: defaultStreakBackfillRetryBackoff,
 		priorityFeeBackfill:        newPriorityFeeBackfillSettings(cfg.Indexer),
+		versionedHashBackfill:      newVersionedHashBackfillSettings(cfg.Indexer),
 		builderBackfill:            newBuilderBackfillSettings(cfg.Indexer),
 		archiveAudit:               newArchiveAuditSettings(cfg.Indexer, network.Name),
 		candidateSnapshotMaxLag:    durationOrDefault(cfg.Indexer.CandidateSnapshotMaxLag, defaultCandidateSnapshotMaxLag),
@@ -656,6 +660,15 @@ func (i *Indexer) Start() error {
 		go func() {
 			defer i.wg.Done()
 			i.runPriorityFeeBackfill()
+		}()
+	}
+
+	// Fill versioned hashes onto blob rows indexed before they were stored.
+	if i.db != nil && i.versionedHashBackfill.enabled {
+		i.wg.Add(1)
+		go func() {
+			defer i.wg.Done()
+			i.runVersionedHashBackfill()
 		}()
 	}
 

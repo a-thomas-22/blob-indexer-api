@@ -56,6 +56,10 @@ indexer:
   # refetching each block and updating in place. Resumable; pause throttles RPC use.
   priority_fee_backfill_enabled: true
   priority_fee_backfill_pause: 250ms
+  # Fill versioned hashes onto blob rows indexed before they were stored, the
+  # same way.
+  versioned_hash_backfill_enabled: true
+  versioned_hash_backfill_pause: 250ms
   # Record what the pending blob pool held when a block arrived, but only for
   # blocks that just arrived: an older block is indexed with no snapshot
   # rather than one of a pool that has moved on.

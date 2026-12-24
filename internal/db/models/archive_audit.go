@@ -14,9 +14,15 @@ type ArchiveAuditState struct {
 	NextBlock int64 `json:"next_block"`
 	// CheckedBlobs counts blobs looked up in the archive, found or not.
 	CheckedBlobs int64 `json:"checked_blobs"`
-	// UnverifiableBlobs counts blobs indexed without a versioned hash, which
-	// cannot be looked up.
+	// UnverifiableBlobs counts blobs that had no versioned hash when the audit
+	// reached them and have not been looked up since.
 	UnverifiableBlobs int64 `json:"unverifiable_blobs"`
+	// UnverifiableThrough is the last block with such a blob. Zero alongside a
+	// count means the progress predates this field.
+	UnverifiableThrough int64 `json:"unverifiable_through,omitempty"`
+	// RevisitedThrough is how far the second pass, which looks those blobs up
+	// once their hashes are filled in, has got towards UnverifiableThrough.
+	RevisitedThrough int64 `json:"revisited_through,omitempty"`
 	// Missing lists every blob the archive does not hold. Entries are looked
 	// up again regularly and removed once the archive has them.
 	Missing []ArchiveMissingBlob `json:"missing"`

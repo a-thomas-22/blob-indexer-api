@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -86,7 +87,9 @@ func newArchiveAuditSettings(cfg config.IndexerConfig, network string) archiveAu
 
 // runArchiveAudit compares every indexed blob with the blob archive, oldest
 // first, then keeps up with new blocks until the indexer stops. Progress is
-// saved per step, so a restart resumes where the last one ended.
+// saved per step, so a restart resumes where the last one ended. Blobs that
+// had no hash when it passed them are looked up again once the versioned hash
+// backfill has filled them in.
 //
 // It proves that the archive's index lists each blob. It does not download
 // them: the archive validates its stored bytes itself.
@@ -136,6 +139,16 @@ func (i *Indexer) archiveAuditStep() (caughtUp bool, err error) {
 		return false, err
 	}
 
+	if len(state.Missing) < i.archiveAudit.maxMissing {
+		start, end, err := i.archiveRevisitWindow(&state, bounds.Min)
+		if err != nil {
+			return false, err
+		}
+		if start <= end {
+			return false, i.revisitArchiveBlocks(&state, start, end)
+		}
+	}
+
 	last := bounds.Max - archiveAuditTipMargin
 	if state.NextBlock > last || len(state.Missing) >= i.archiveAudit.maxMissing {
 		if err := i.recheckMissingBlobs(&state); err != nil {
@@ -145,38 +158,23 @@ func (i *Indexer) archiveAuditStep() (caughtUp bool, err error) {
 	}
 
 	end := min(state.NextBlock+i.archiveAudit.windowBlocks-1, last)
-	blobs, err := i.db.ArchiveAuditBlobs(i.ctx, i.network.ChainID, state.NextBlock, end)
+	audited, next, lookupErr, err := i.auditArchiveWindow(state.NextBlock, end)
 	if err != nil {
 		return false, err
 	}
-	blocks, err := i.groupArchiveAuditBlobs(blobs)
-	if err != nil {
-		return false, err
-	}
-
-	done, lookupErr := i.auditArchiveBlocks(blocks)
-	for _, block := range blocks[:done] {
+	for _, block := range audited {
 		state.CheckedBlobs += block.hashed
-		state.UnverifiableBlobs += block.unhashed
-		for _, hash := range block.missing {
-			logger.Warn("Blob missing from the archive",
-				zap.String("network", i.network.Name),
-				zap.Int64("block", block.number),
-				zap.Uint64("slot", block.slot),
-				zap.String("versioned_hash", hash))
-			state.Missing = append(state.Missing, models.ArchiveMissingBlob{
-				BlockNumber: block.number, Slot: block.slot, VersionedHash: hash,
-			})
+		if block.unhashed > 0 {
+			state.UnverifiableBlobs += block.unhashed
+			state.UnverifiableThrough = block.number
 		}
+		i.recordMissingBlobs(&state, block)
 	}
-	state.NextBlock = end + 1
-	if done < len(blocks) {
-		state.NextBlock = blocks[done].number
-	}
+	state.NextBlock = next
 
 	notYet := errors.Is(lookupErr, errNotArchivedYet)
 	if lookupErr != nil && !notYet {
-		if done == 0 {
+		if len(audited) == 0 {
 			return false, lookupErr
 		}
 		return false, errors.Join(lookupErr, i.saveArchiveAuditState(&state))
@@ -189,6 +187,95 @@ func (i *Indexer) archiveAuditStep() (caughtUp bool, err error) {
 		}
 	}
 	return notYet, i.saveArchiveAuditState(&state)
+}
+
+// archiveRevisitWindow returns the next window of blocks to look up again now
+// that their blobs' hashes have been filled in, or an empty one when there is
+// none.
+func (i *Indexer) archiveRevisitWindow(state *models.ArchiveAuditState, firstBlock int64) (start, end int64, err error) {
+	if state.UnverifiableBlobs > 0 && state.UnverifiableThrough == 0 {
+		// Progress saved before UnverifiableThrough existed. Rows without a
+		// hash are the ones an old release indexed oldest first, so they are
+		// the network's earliest blobs and the count alone locates them.
+		state.UnverifiableThrough, err = i.db.BlockOfEarliestBlobs(i.ctx, i.network.ChainID, state.UnverifiableBlobs)
+		if err != nil {
+			return 0, 0, err
+		}
+	}
+	start = max(state.RevisitedThrough+1, firstBlock)
+	if start > state.UnverifiableThrough {
+		return 0, -1, nil
+	}
+	end = min(start+i.archiveAudit.windowBlocks-1, state.UnverifiableThrough)
+	filled, err := i.versionedHashBackfillCheckpoint()
+	if err != nil {
+		return 0, 0, err
+	}
+	if filled < end {
+		return 0, -1, nil
+	}
+	return start, end, nil
+}
+
+// revisitArchiveBlocks looks up blocks the audit already passed and moves
+// their blobs from unverifiable to checked. It takes the place of a regular
+// step, so the two never spend the archive's read budget at the same time.
+//
+// The blocks can also hold blobs checked the first time round, and which ones
+// is not recorded. The counts are still exact once the whole range is done,
+// because every blob in it has then been looked up.
+func (i *Indexer) revisitArchiveBlocks(state *models.ArchiveAuditState, start, end int64) error {
+	audited, next, lookupErr, err := i.auditArchiveWindow(start, end)
+	if err != nil {
+		return err
+	}
+	if lookupErr != nil && len(audited) == 0 {
+		return lookupErr
+	}
+	for _, block := range audited {
+		verified := min(block.hashed, state.UnverifiableBlobs)
+		state.CheckedBlobs += verified
+		state.UnverifiableBlobs -= verified
+		i.recordMissingBlobs(state, block)
+	}
+	state.RevisitedThrough = next - 1
+	return errors.Join(lookupErr, i.saveArchiveAuditState(state))
+}
+
+// auditArchiveWindow looks up the blobs in a block range. It returns the
+// leading blocks that completed, the block to continue from, and in lookupErr
+// what stopped it short of the end.
+func (i *Indexer) auditArchiveWindow(start, end int64) (audited []*archiveAuditBlock, next int64, lookupErr, err error) {
+	blobs, err := i.db.ArchiveAuditBlobs(i.ctx, i.network.ChainID, start, end)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	blocks, err := i.groupArchiveAuditBlobs(blobs)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	done, lookupErr := i.auditArchiveBlocks(blocks)
+	next = end + 1
+	if done < len(blocks) {
+		next = blocks[done].number
+	}
+	return blocks[:done], next, lookupErr, nil
+}
+
+// recordMissingBlobs adds the blobs a block lacks in the archive to state.
+func (i *Indexer) recordMissingBlobs(state *models.ArchiveAuditState, block *archiveAuditBlock) {
+	for _, hash := range block.missing {
+		blob := models.ArchiveMissingBlob{BlockNumber: block.number, Slot: block.slot, VersionedHash: hash}
+		if slices.Contains(state.Missing, blob) {
+			continue
+		}
+		logger.Warn("Blob missing from the archive",
+			zap.String("network", i.network.Name),
+			zap.Int64("block", block.number),
+			zap.Uint64("slot", block.slot),
+			zap.String("versioned_hash", hash))
+		state.Missing = append(state.Missing, blob)
+	}
 }
 
 // archiveAuditState loads saved progress, or starts at the first block.
