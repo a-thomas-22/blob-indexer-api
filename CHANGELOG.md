@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.22.0...blob-indexer-api-v0.23.0) (2026-12-24)
+
+
+### Features
+
+* **indexer:** backfill missing versioned hashes and audit those blobs ([#380](https://github.com/a-thomas-22/blob-indexer-api/issues/380)) ([f1e582c](https://github.com/a-thomas-22/blob-indexer-api/commit/f1e582c1fc798c2e8bd6d4711423bd0fb6d27c91))
+
 ## [0.22.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.21.2...blob-indexer-api-v0.22.0) (2026-12-23)
 
 
