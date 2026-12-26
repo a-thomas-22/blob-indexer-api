@@ -25,6 +25,10 @@ type Service struct {
 	blobList     BlobListConfig
 	refreshMu    sync.Mutex
 	refreshing   bool
+	// writeLock serializes relabeling with the indexer's own blob writes.
+	writeLock        func() (unlock func())
+	relabelBatchRows int
+	relabelPause     time.Duration
 	// Network ID
 	networkID int
 }
@@ -42,10 +46,12 @@ func NewService(database *db.DB, networkID ...int) *Service {
 	}
 
 	return &Service{
-		db:           database,
-		knownUsers:   make(map[string]string),
-		claimsByAddr: make(map[string][]Claim),
-		networkID:    effectiveChainID,
+		db:               database,
+		knownUsers:       make(map[string]string),
+		claimsByAddr:     make(map[string][]Claim),
+		relabelBatchRows: defaultRelabelBatchRows,
+		relabelPause:     defaultRelabelPause,
+		networkID:        effectiveChainID,
 	}
 }
 
@@ -54,17 +60,20 @@ func (s *Service) ConfigureBlobList(cfg BlobListConfig) {
 	s.blobList = cfg.withDefaults()
 }
 
-// Initialize loads attribution mappings and starts background refreshes.
+// Initialize loads attribution mappings and starts background refreshes. Blobs
+// whose attribution changed are relabeled in the background, because indexing
+// does not start until Initialize returns.
 func (s *Service) Initialize(ctx context.Context) error {
 	logger.Info("Initializing attribution service", zap.Int("chain_id", s.networkID))
 
 	if s.blobList.Enabled {
-		if err := s.RefreshBlobList(ctx); err != nil {
+		synced, err := s.refreshBlobListClaims(ctx)
+		if err != nil {
 			logger.Error("Failed to refresh blob-list attributions",
 				zap.Int("chain_id", s.networkID),
 				zap.Error(err))
 		}
-		s.startBlobListRefresh(ctx)
+		s.startBlobListRefresh(ctx, synced)
 	}
 
 	s.knownUsersMu.Lock()
