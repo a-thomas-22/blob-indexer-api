@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.2](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.23.1...blob-indexer-api-v0.23.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **indexer:** close the relabeling gaps left after 0.23.1 ([#387](https://github.com/a-thomas-22/blob-indexer-api/issues/387)) ([06d913c](https://github.com/a-thomas-22/blob-indexer-api/commit/06d913c87972a0fc04f011599770085c3bd8627a))
+
 ## [0.23.1](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.23.0...blob-indexer-api-v0.23.1) (2026-12-26)
 
 
