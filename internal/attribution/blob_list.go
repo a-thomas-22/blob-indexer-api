@@ -194,11 +194,9 @@ func (s *Service) refreshBlobListClaims(ctx context.Context) error {
 	return nil
 }
 
-// startBlobListRefresh runs the background work: first whatever relabel is
-// queued, then a refresh every interval. Wait returns once it has stopped.
+// startBlobListRefresh runs the background work until ctx ends. Wait returns
+// once it has stopped.
 func (s *Service) startBlobListRefresh(ctx context.Context) {
-	interval := s.blobList.RefreshInterval
-
 	s.refreshMu.Lock()
 	if s.refreshing {
 		s.refreshMu.Unlock()
@@ -210,31 +208,51 @@ func (s *Service) startBlobListRefresh(ctx context.Context) {
 	s.background.Add(1)
 	go func() {
 		defer s.background.Done()
-		if err := s.relabelPending(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("Failed to relabel blobs",
-				zap.Int("chain_id", s.networkID),
-				zap.Error(err))
+		defer func() {
+			s.refreshMu.Lock()
+			s.refreshing = false
+			s.refreshMu.Unlock()
+		}()
+		s.runBlobListRefresh(ctx)
+	}()
+}
+
+// runBlobListRefresh works off the relabel queue and fetches the artifact every
+// interval. A failed relabel is tried again sooner than that: until it succeeds,
+// the address's blobs and aggregates disagree.
+func (s *Service) runBlobListRefresh(ctx context.Context) {
+	interval := s.blobList.RefreshInterval
+	nextFetch := time.Now().Add(interval)
+	for {
+		var err error
+		if interval > 0 && !time.Now().Before(nextFetch) {
+			err = s.RefreshBlobList(ctx)
+			nextFetch = time.Now().Add(interval)
+		} else {
+			err = s.relabelPending(ctx)
 		}
-		if interval <= 0 {
+		if ctx.Err() != nil {
 			return
 		}
 
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := s.RefreshBlobList(ctx); err != nil && ctx.Err() == nil {
-					logger.Error("Failed to refresh blob-list attributions",
-						zap.Int("chain_id", s.networkID),
-						zap.Error(err))
-				}
+		wait := time.Until(nextFetch)
+		if err != nil {
+			logger.Error("Failed to refresh blob-list attributions",
+				zap.Int("chain_id", s.networkID),
+				zap.Error(err))
+			if interval <= 0 || wait > s.relabelRetry {
+				wait = s.relabelRetry
 			}
+		} else if interval <= 0 {
+			return
 		}
-	}()
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }
 
 func (s *Service) fetchBlobListClaims(ctx context.Context, cfg BlobListConfig) ([]Claim, error) {

@@ -31,6 +31,7 @@ type Service struct {
 	writeLock        func() (unlock func())
 	relabelBatchRows int
 	relabelPause     time.Duration
+	relabelRetry     time.Duration
 	background       sync.WaitGroup
 	// Network ID
 	networkID int
@@ -54,6 +55,7 @@ func NewService(database *db.DB, networkID ...int) *Service {
 		claimsByAddr:     make(map[string][]Claim),
 		relabelBatchRows: defaultRelabelBatchRows,
 		relabelPause:     defaultRelabelPause,
+		relabelRetry:     defaultRelabelRetry,
 		networkID:        effectiveChainID,
 	}
 }
@@ -70,10 +72,10 @@ func (s *Service) Initialize(ctx context.Context) error {
 	logger.Info("Initializing attribution service", zap.Int("chain_id", s.networkID))
 
 	if s.blobList.Enabled {
+		// Without the stored claims a failed fetch would leave every blob
+		// unlabeled for good, so an unreadable database stops startup here.
 		if err := s.loadStoredClaims(ctx); err != nil {
-			logger.Error("Failed to load stored attributions",
-				zap.Int("chain_id", s.networkID),
-				zap.Error(err))
+			return err
 		}
 		if err := s.refreshBlobListClaims(ctx); err != nil {
 			logger.Error("Failed to refresh blob-list attributions",

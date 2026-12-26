@@ -60,6 +60,15 @@ func seedSenderBlocks(t *testing.T, conn *sqlx.DB, sender, label string, first, 
 	`, sender, label, first, last, blobsPerBlock)
 }
 
+func seedPendingBlob(t *testing.T, conn *sqlx.DB) {
+	t.Helper()
+	mustExec(t, conn, `
+		INSERT INTO mempool_blobs (chain_id, tx_hash, blob_index, from_address, user_attribution,
+			blob_size_bytes, base_fee_per_blob_gas, tip_per_blob_gas, total_cost_wei, timestamp)
+		VALUES (1, '0xpending', 0, $1, '', 131072, 10, 2, 100, NOW())
+	`, relabelSenderAddress)
+}
+
 func relabelTestService(conn *sqlx.DB, batchRows int) *Service {
 	svc := NewService(&db.DB{DB: conn}, 1)
 	svc.relabelBatchRows, svc.relabelPause = batchRows, 0
@@ -149,11 +158,7 @@ func TestRelabel_LabelsEveryBlobAndAggregate(t *testing.T) {
 	conn := relabelTestDB(t)
 	ctx := context.Background()
 	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 60, 5)
-	mustExec(t, conn, `
-		INSERT INTO mempool_blobs (chain_id, tx_hash, blob_index, from_address, user_attribution,
-			blob_size_bytes, base_fee_per_blob_gas, tip_per_blob_gas, total_cost_wei, timestamp)
-		VALUES (1, '0xpending', 0, $1, '', 131072, 10, 2, 100, NOW())
-	`, relabelSenderAddress)
+	seedPendingBlob(t, conn)
 	mustExec(t, conn, "INSERT INTO indexed_blocks (chain_id, block_number, block_hash, parent_hash) VALUES (1, 60, '0xh', '0xp')")
 	// Seven rows a page against five a block: pages end mid-block.
 	svc := relabelTestService(conn, 7)
@@ -193,10 +198,10 @@ func TestRelabel_ResumesAfterInterruption(t *testing.T) {
 	interrupted := relabelTestService(conn, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	locks := 0 // one to publish the claims, then one a page
+	locks := 0 // publish the claims, pending blobs, then one a page
 	interrupted.UseWriteLock(func() func() {
 		locks++
-		if locks == 4 {
+		if locks == 5 {
 			cancel()
 		}
 		return func() {}
@@ -234,15 +239,8 @@ func TestRelabel_RunsBesideLiveInserts(t *testing.T) {
 	lock := func() func() { writes.Lock(); return writes.Unlock }
 	svc.UseWriteLock(lock)
 
-	claims := []Claim{relabelClaim("Rollup", 0, nil)}
-	stats, err := svc.syncBlobListClaims(ctx, claims)
-	if err != nil {
-		t.Fatalf("sync: %v", err)
-	}
-	svc.setClaims(claims, stats.CurrentBlock)
-
 	done := make(chan error, 1)
-	go func() { done <- svc.relabelPending(ctx) }()
+	go func() { done <- applyClaims(ctx, svc, []Claim{relabelClaim("Rollup", 0, nil)}) }()
 	during := 0
 	for block := 201; ; block++ {
 		unlock := lock()
@@ -250,6 +248,13 @@ func TestRelabel_RunsBesideLiveInserts(t *testing.T) {
 		unlock()
 		if err := svc.BatchUpdateUserLastSeen(ctx, []string{relabelSenderAddress}); err != nil {
 			t.Fatalf("last_seen update: %v", err)
+		}
+		var relabeled int
+		if err := conn.Get(&relabeled, "SELECT COUNT(*) FROM blobs WHERE block_number <= 200 AND user_attribution <> ''"); err != nil {
+			t.Fatalf("count: %v", err)
+		}
+		if relabeled > 0 && relabeled < 1000 {
+			during++
 		}
 		select {
 		case err := <-done:
@@ -262,7 +267,6 @@ func TestRelabel_RunsBesideLiveInserts(t *testing.T) {
 			assertLabels(t, conn, svc, "Rollup")
 			return
 		default:
-			during++
 		}
 	}
 }
@@ -283,7 +287,7 @@ func TestRelabel_KeepsCurrentNameWhileHistoryChanges(t *testing.T) {
 	locks := 0
 	svc.UseWriteLock(func() func() {
 		locks++
-		if locks == 3 {
+		if locks == 4 {
 			cancel()
 		}
 		return func() {}
@@ -316,7 +320,7 @@ func TestRelabel_FinishesRollupsAnEarlierWalkLeft(t *testing.T) {
 	locks := 0
 	svc.UseWriteLock(func() func() {
 		locks++
-		if locks == 2 {
+		if locks == 4 {
 			cancel()
 		}
 		return func() {}
@@ -324,10 +328,33 @@ func TestRelabel_FinishesRollupsAnEarlierWalkLeft(t *testing.T) {
 	if err := applyClaims(ctx, svc, []Claim{relabelClaim("Rollup", 0, nil)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted relabel error = %v, want context.Canceled", err)
 	}
+	labelCounts := func(table string) (labeled int) {
+		t.Helper()
+		if err := conn.Get(&labeled, "SELECT COUNT(*) FROM "+table+" WHERE user_attribution = 'Rollup'"); err != nil {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		return labeled
+	}
+	const dayRollups = "(SELECT * FROM blob_chart_rollups WHERE bucket_seconds = 86400) days"
+	if blobs, days := labelCounts("blobs"), labelCounts(dayRollups); blobs != 5 || days != 0 {
+		t.Fatalf("after the interruption: %d blobs and %d days labeled, want 5 and 0", blobs, days)
+	}
+
+	var before, after int64
+	const blobWrites = "SELECT COALESCE(SUM(xmin::text::bigint), 0) FROM blobs"
+	if err := conn.Get(&before, blobWrites); err != nil {
+		t.Fatalf("read row versions: %v", err)
+	}
 	end := int64(5)
 	resumed := relabelTestService(conn, 5)
 	if err := applyClaims(context.Background(), resumed, []Claim{relabelClaim("Rollup", 0, &end)}); err != nil {
 		t.Fatalf("resume: %v", err)
+	}
+	if err := conn.Get(&after, blobWrites); err != nil {
+		t.Fatalf("read row versions: %v", err)
+	}
+	if before != after {
+		t.Fatal("the resumed walk rewrote blobs; it was meant to find only rollups wrong")
 	}
 	assertLabels(t, conn, resumed, "Rollup")
 }
@@ -368,7 +395,7 @@ func TestRelabel_SeesRowsFilledInBehindTheWalk(t *testing.T) {
 	locks := 0
 	svc.UseWriteLock(func() func() {
 		locks++
-		if locks == 4 {
+		if locks == 5 {
 			seedSenderBlocks(t, conn, relabelSenderAddress, "Rollup", 1, 20, 1)
 		}
 		return func() {}
@@ -408,6 +435,79 @@ func TestPublishClaims_WaitsForBlocksLabeledFromOldClaims(t *testing.T) {
 	unlock()
 	if err := <-done; err != nil {
 		t.Fatalf("relabel: %v", err)
+	}
+	assertLabels(t, conn, svc, "Rollup")
+}
+
+// TestRelabel_LabelsPendingBlobsFirst stops the relabel before its first page.
+func TestRelabel_LabelsPendingBlobsFirst(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 20, 1)
+	seedPendingBlob(t, conn)
+	// The node is past the claim's start, the indexer is not there yet.
+	mustExec(t, conn, "INSERT INTO indexed_blocks (chain_id, block_number, block_hash, parent_hash) VALUES (1, 20, '0xh', '0xp')")
+	mustExec(t, conn, "INSERT INTO indexer_metadata (chain_id, key, value) VALUES (1, 'current_chain_head', '40')")
+	svc := relabelTestService(conn, 5)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	locks := 0
+	svc.UseWriteLock(func() func() {
+		locks++
+		if locks == 3 {
+			cancel()
+		}
+		return func() {}
+	})
+	if err := applyClaims(ctx, svc, []Claim{relabelClaim("Rollup", 30, nil)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted relabel error = %v, want context.Canceled", err)
+	}
+	var label string
+	if err := conn.Get(&label, "SELECT user_attribution FROM mempool_blobs"); err != nil || label != "Rollup" {
+		t.Fatalf("pending blob label = %q (err %v), want Rollup", label, err)
+	}
+}
+
+// TestRelabel_ExpiredAndFutureClaims covers senders whose newest blobs, or all
+// of them, lie outside their claims.
+func TestRelabel_ExpiredAndFutureClaims(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 60, 2)
+	svc := relabelTestService(conn, 10)
+	first, second := int64(10), int64(30)
+	// Ranks below the older claim, so the newest claim is not the first window.
+	weaker := relabelClaim("Later", 20, &second)
+	weaker.Confidence = ""
+	for _, step := range []struct {
+		name   string
+		claims []Claim
+		label  string
+	}{
+		{"expired", []Claim{relabelClaim("Old", 5, &first)}, "Old"},
+		{"two expired", []Claim{relabelClaim("Old", 5, &first), relabelClaim("Later", 20, &second)}, "Later"},
+		{"weaker claim is newest", []Claim{relabelClaim("Old", 5, &first), weaker}, "Later"},
+		{"not started", []Claim{relabelClaim("Future", 500, nil)}, ""},
+		{"ended before the first blob", []Claim{relabelClaim("Past", 0, new(int64))}, ""},
+	} {
+		if err := applyClaims(context.Background(), svc, step.claims); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		assertLabels(t, conn, svc, step.label)
+	}
+}
+
+// TestRelabel_LimitsHowMuchTimeAPageCovers walks a sender with a blob a day.
+func TestRelabel_LimitsHowMuchTimeAPageCovers(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 60, 1)
+	mustExec(t, conn, "UPDATE blobs SET timestamp = TIMESTAMP '2025-01-01' + block_number * INTERVAL '1 day'")
+	svc := relabelTestService(conn, 250)
+	pages := -2 // publishing the claims and the pending blobs
+	svc.UseWriteLock(func() func() { pages++; return func() {} })
+	if err := applyClaims(context.Background(), svc, []Claim{relabelClaim("Rollup", 0, nil)}); err != nil {
+		t.Fatalf("relabel: %v", err)
+	}
+	if pages != 8 {
+		t.Fatalf("walked 60 days in %d pages, want 8 of up to 8 days", pages)
 	}
 	assertLabels(t, conn, svc, "Rollup")
 }
