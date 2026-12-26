@@ -382,6 +382,7 @@ func New(ctx context.Context, database *db.DB, ethClient *ethereum.Client, cfg *
 		failedBlocks:               make(map[uint64]int),
 		failedBlockNextRetry:       make(map[uint64]time.Time),
 	}
+	attributionSvc.UseWriteLock(idx.lockDBWrites)
 	// Seed the chain config from the compiled baseline; refreshed with the
 	// node's learned eth_config schedule on startup and on the poll ticker.
 	idx.chainConfig.Store(blobparams.ChainConfigForID(network.ChainID))
@@ -2359,6 +2360,14 @@ func (i *Indexer) insertBlockData(blobs []models.Blob, indexedBlock models.Index
 
 	if atomic.LoadUint64(&i.reorgEpoch) != fetchEpoch {
 		return fmt.Errorf("discarding block %d: %w", indexedBlock.BlockNumber, errStaleBlockFetch)
+	}
+
+	// Label under the write lock: the claims may have changed since the block
+	// was fetched, and a relabel that already passed this block will not return.
+	if i.attribution != nil {
+		for idx := range blobs {
+			blobs[idx].UserAttribution = i.attribution.GetUserAttributionForBlock(blobs[idx].FromAddress, blobs[idx].BlockNumber)
+		}
 	}
 
 	tx, err := i.db.BeginTxx(i.ctx, nil)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/lib/pq"
 	"go.uber.org/zap"
 
+	"github.com/a-thomas-22/blob-indexer-api/internal/db/models"
 	"github.com/a-thomas-22/blob-indexer-api/internal/logger"
 )
 
@@ -95,23 +97,34 @@ type blobListClaim struct {
 }
 
 type blobListSyncStats struct {
-	Claims              int
-	CurrentUsers        int
-	CurrentBlock        int64
-	ChangedAddresses    int
-	BlobsCleared        int64
-	BlobsReattributed   int64
-	PendingReattributed int64
-	BlobUsersDeleted    int64
-	BlobUsersUpserted   int64
+	Claims            int
+	CurrentUsers      int
+	CurrentBlock      int64
+	ChangedAddresses  int
+	BlobUsersDeleted  int64
+	BlobUsersUpserted int64
 }
 
 // RefreshBlobList fetches the latest blob-list artifact, updates the runtime
-// mappings, and syncs derived database attribution state.
+// mappings, and relabels the stored blobs whose attribution changed. After a
+// large artifact change the relabel can take hours; it runs in small
+// transactions and resumes on the next refresh if interrupted.
 func (s *Service) RefreshBlobList(ctx context.Context) error {
+	synced, err := s.refreshBlobListClaims(ctx)
+	if err != nil || !synced {
+		return err
+	}
+	return s.relabelPending(ctx)
+}
+
+// refreshBlobListClaims fetches the artifact, stores its claims, and publishes
+// them to the runtime mappings. It reports false when there was no artifact to
+// sync, in which case the runtime claims are not current and nothing may be
+// relabeled from them.
+func (s *Service) refreshBlobListClaims(ctx context.Context) (bool, error) {
 	cfg := s.blobList.withDefaults()
 	if !cfg.Enabled {
-		return nil
+		return false, nil
 	}
 
 	claims, err := s.fetchBlobListClaims(ctx, cfg)
@@ -125,16 +138,19 @@ func (s *Service) RefreshBlobList(ctx context.Context) error {
 			logger.Warn("No blob-list attribution artifact for chain; skipping refresh (verify base URL if this chain should be covered)",
 				zap.Int("chain_id", s.networkID),
 				zap.String("url", s.blobListURL(cfg)))
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 
 	stats := blobListSyncStats{Claims: len(claims)}
 	if s.db != nil {
-		stats, err = s.syncBlobListClaims(ctx, claims)
-		if err != nil {
+		err = retryOnDeadlock(ctx, func() (err error) {
+			stats, err = s.syncBlobListClaims(ctx, claims)
 			return err
+		})
+		if err != nil {
+			return false, err
 		}
 	}
 
@@ -145,18 +161,17 @@ func (s *Service) RefreshBlobList(ctx context.Context) error {
 		zap.Int("claims", stats.Claims),
 		zap.Int("current_users", stats.CurrentUsers),
 		zap.Int("changed_addresses", stats.ChangedAddresses),
-		zap.Int64("blobs_cleared", stats.BlobsCleared),
-		zap.Int64("blobs_reattributed", stats.BlobsReattributed),
-		zap.Int64("pending_reattributed", stats.PendingReattributed),
 		zap.Int64("blob_users_deleted", stats.BlobUsersDeleted),
 		zap.Int64("blob_users_upserted", stats.BlobUsersUpserted))
 
-	return nil
+	return true, nil
 }
 
-func (s *Service) startBlobListRefresh(ctx context.Context) {
+// startBlobListRefresh runs the background work: first the relabel the startup
+// refresh queued, when relabel is set, then a refresh every interval.
+func (s *Service) startBlobListRefresh(ctx context.Context, relabel bool) {
 	interval := s.blobList.RefreshInterval
-	if interval <= 0 {
+	if interval <= 0 && !relabel {
 		return
 	}
 
@@ -169,6 +184,17 @@ func (s *Service) startBlobListRefresh(ctx context.Context) {
 	s.refreshMu.Unlock()
 
 	go func() {
+		if relabel {
+			if err := s.relabelPending(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("Failed to relabel blobs",
+					zap.Int("chain_id", s.networkID),
+					zap.Error(err))
+			}
+		}
+		if interval <= 0 {
+			return
+		}
+
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
@@ -177,7 +203,7 @@ func (s *Service) startBlobListRefresh(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := s.RefreshBlobList(ctx); err != nil {
+				if err := s.RefreshBlobList(ctx); err != nil && ctx.Err() == nil {
 					logger.Error("Failed to refresh blob-list attributions",
 						zap.Int("chain_id", s.networkID),
 						zap.Error(err))
@@ -328,7 +354,10 @@ func claimSortLess(a, b Claim) bool {
 	if (a.ValidToBlock == nil) != (b.ValidToBlock == nil) {
 		return a.ValidToBlock == nil
 	}
-	return a.Name < b.Name
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+	return a.ValidToBlock != nil && b.ValidToBlock != nil && *a.ValidToBlock > *b.ValidToBlock
 }
 
 func claimScore(claim Claim) int {
@@ -364,7 +393,10 @@ func bestClaimsAtBlock(claims []Claim, blockNumber int64) map[string]Claim {
 	return best
 }
 
-func changedClaimAddresses(previous, current []Claim) []string {
+// changedLabelAddresses lists the addresses whose blobs could be labeled
+// differently under current than under previous. Edits that cannot change a
+// label, such as a new category or role, do not count.
+func changedLabelAddresses(previous, current []Claim) []string {
 	previousByAddress := claimsByAddress(previous)
 	currentByAddress := claimsByAddress(current)
 	addresses := make(map[string]struct{}, len(previousByAddress)+len(currentByAddress))
@@ -377,7 +409,7 @@ func changedClaimAddresses(previous, current []Claim) []string {
 
 	changed := make([]string, 0, len(addresses))
 	for address := range addresses {
-		if !sameClaims(previousByAddress[address], currentByAddress[address]) {
+		if !slices.Equal(labelWindows(previousByAddress[address]), labelWindows(currentByAddress[address])) {
 			changed = append(changed, address)
 		}
 	}
@@ -397,45 +429,10 @@ func claimsByAddress(claims []Claim) map[string][]Claim {
 	return byAddress
 }
 
-func sameClaims(a, b []Claim) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if !sameClaim(a[i], b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func sameClaim(a, b Claim) bool {
-	if a.ChainID != b.ChainID ||
-		a.Source != b.Source ||
-		a.Address != b.Address ||
-		a.EntityID != b.EntityID ||
-		a.Name != b.Name ||
-		a.Category != b.Category ||
-		a.Role != b.Role ||
-		a.Confidence != b.Confidence ||
-		a.Status != b.Status ||
-		a.ValidFromBlock != b.ValidFromBlock {
-		return false
-	}
-	if (a.ValidToBlock == nil) != (b.ValidToBlock == nil) {
-		return false
-	}
-	return a.ValidToBlock == nil || *a.ValidToBlock == *b.ValidToBlock
-}
-
-func makeAddressSet(addresses []string) map[string]struct{} {
-	set := make(map[string]struct{}, len(addresses))
-	for _, address := range addresses {
-		set[address] = struct{}{}
-	}
-	return set
-}
-
+// syncBlobListClaims stores the artifact's claims and the blob_users names
+// derived from them, and queues the addresses whose blobs need new labels. It
+// writes no blobs itself: they can number millions, and this transaction locks
+// blob_users rows that every live block updates.
 func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobListSyncStats, error) {
 	stats := blobListSyncStats{Claims: len(claims)}
 
@@ -483,10 +480,15 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 	}
 
 	currentUsers := bestClaimsAtBlock(claims, stats.CurrentBlock)
-	changedAddresses := changedClaimAddresses(previous, claims)
-	changedAddressSet := makeAddressSet(changedAddresses)
+	changedAddresses := changedLabelAddresses(previous, claims)
 	stats.CurrentUsers = len(currentUsers)
 	stats.ChangedAddresses = len(changedAddresses)
+
+	currentAddresses := make([]string, 0, len(currentUsers))
+	for address := range currentUsers {
+		currentAddresses = append(currentAddresses, address)
+	}
+	sort.Strings(currentAddresses)
 
 	// blob_users is the current-only projection of the registry — the full
 	// historical address set lives in blob_attribution_claims — so a row
@@ -509,12 +511,6 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 	// real tip to evaluate against — stale rows are recoverable, a wiped
 	// projection mid-reindex is a visible outage.
 	if stats.CurrentBlock >= 0 {
-		currentAddresses := make([]string, 0, len(currentUsers))
-		for address := range currentUsers {
-			currentAddresses = append(currentAddresses, address)
-		}
-		sort.Strings(currentAddresses)
-
 		staleRes, err := tx.ExecContext(ctx, `
 			DELETE FROM blob_users
 			WHERE chain_id = $1
@@ -527,7 +523,8 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 		stats.BlobUsersDeleted = rowsAffected(staleRes)
 	}
 
-	for _, claim := range currentUsers {
+	for _, address := range currentAddresses {
+		claim := currentUsers[address]
 		description := claim.description()
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO blob_users (chain_id, address, name, description, category, first_seen, last_seen)
@@ -542,62 +539,27 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 		stats.BlobUsersUpserted++
 	}
 
+	// Queued in the same transaction that stores the claims. From here on a
+	// diff against the stored claims no longer finds these addresses, so the
+	// queue is the only record that their blobs are out of date.
 	if len(changedAddresses) > 0 {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE blobs
-			SET user_attribution = ''
-			WHERE chain_id = $1
-				AND LOWER(from_address) = ANY($2)
-				AND COALESCE(user_attribution, '') <> ''
-		`, s.networkID, pq.Array(changedAddresses))
-		if err != nil {
-			return stats, fmt.Errorf("failed to clear old blob attributions: %w", err)
-		}
-		stats.BlobsCleared = rowsAffected(res)
-
-		mempoolRes, err := tx.ExecContext(ctx, `
-			UPDATE mempool_blobs
-			SET user_attribution = ''
-			WHERE chain_id = $1
-				AND LOWER(from_address) = ANY($2)
-				AND COALESCE(user_attribution, '') <> ''
-		`, s.networkID, pq.Array(changedAddresses))
-		if err != nil {
-			return stats, fmt.Errorf("failed to clear old pending blob attributions: %w", err)
-		}
-		stats.BlobsCleared += rowsAffected(mempoolRes)
-	}
-
-	sortClaimsForApplication(claims)
-	for _, claim := range claims {
-		if _, ok := changedAddressSet[claim.Address]; !ok {
-			continue
-		}
-		if strings.EqualFold(claim.Status, claimStatusDisputed) {
-			continue
-		}
-		res, err := updateBlobsForClaim(ctx, tx, s.networkID, claim)
+		pending, err := loadPendingRelabels(ctx, tx, s.networkID)
 		if err != nil {
 			return stats, err
 		}
-		stats.BlobsReattributed += rowsAffected(res)
-	}
-
-	for _, claim := range currentUsers {
-		if _, ok := changedAddressSet[claim.Address]; !ok {
-			continue
-		}
-		res, err := tx.ExecContext(ctx, `
-			UPDATE mempool_blobs
-			SET user_attribution = $1
-			WHERE chain_id = $2
-				AND LOWER(from_address) = $3
-				AND COALESCE(user_attribution, '') IS DISTINCT FROM $1
-		`, claim.Name, s.networkID, claim.Address)
+		pending = append(pending, changedAddresses...)
+		slices.Sort(pending)
+		queue, err := json.Marshal(slices.Compact(pending))
 		if err != nil {
-			return stats, fmt.Errorf("failed to update pending blob attributions for %s: %w", claim.Address, err)
+			return stats, fmt.Errorf("failed to encode pending relabels: %w", err)
 		}
-		stats.PendingReattributed += rowsAffected(res)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO indexer_metadata (chain_id, key, value)
+			VALUES ($1, $2, $3)
+			ON CONFLICT (chain_id, key) DO UPDATE SET value = EXCLUDED.value
+		`, s.networkID, models.MetadataBlobListRelabelPending, string(queue)); err != nil {
+			return stats, fmt.Errorf("failed to queue relabels: %w", err)
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -605,52 +567,6 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 	}
 
 	return stats, nil
-}
-
-type claimExecutor interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}
-
-func updateBlobsForClaim(ctx context.Context, execer claimExecutor, networkID int, claim Claim) (sql.Result, error) {
-	if claim.ValidToBlock == nil {
-		res, err := execer.ExecContext(ctx, `
-			UPDATE blobs
-			SET user_attribution = $1
-			WHERE chain_id = $2
-				AND LOWER(from_address) = $3
-				AND block_number >= $4
-				AND block_number >= 0
-				AND COALESCE(user_attribution, '') IS DISTINCT FROM $1
-		`, claim.Name, networkID, claim.Address, claim.ValidFromBlock)
-		if err != nil {
-			return nil, fmt.Errorf("failed to update blob attributions for %s: %w", claim.Address, err)
-		}
-		return res, nil
-	}
-
-	res, err := execer.ExecContext(ctx, `
-		UPDATE blobs
-		SET user_attribution = $1
-		WHERE chain_id = $2
-			AND LOWER(from_address) = $3
-			AND block_number >= $4
-			AND block_number <= $5
-			AND block_number >= 0
-			AND COALESCE(user_attribution, '') IS DISTINCT FROM $1
-	`, claim.Name, networkID, claim.Address, claim.ValidFromBlock, *claim.ValidToBlock)
-	if err != nil {
-		return nil, fmt.Errorf("failed to update blob attributions for %s: %w", claim.Address, err)
-	}
-	return res, nil
-}
-
-func sortClaimsForApplication(claims []Claim) {
-	sort.SliceStable(claims, func(i, j int) bool {
-		if aScore, bScore := claimScore(claims[i]), claimScore(claims[j]); aScore != bScore {
-			return aScore < bScore
-		}
-		return claims[i].ValidFromBlock < claims[j].ValidFromBlock
-	})
 }
 
 // description renders the blob_users description for a claim. The

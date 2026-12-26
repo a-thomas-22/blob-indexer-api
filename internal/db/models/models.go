@@ -370,6 +370,10 @@ const (
 	// binary's registry differs, the indexer relabels existing rows from
 	// their raw fields before recording the new fingerprint.
 	MetadataBlockBuilderRegistryVersion = "block_builder_registry_version"
+
+	// MetadataBlobListRelabelPending is a JSON array of the addresses whose
+	// stored blobs may not match their blob-list claims yet.
+	MetadataBlobListRelabelPending = "blob_list_relabel_pending"
 )
 
 // FormatMetadataTimestamp serializes metadata timestamps consistently.

@@ -204,7 +204,7 @@ func newBlobFixture() models.Blob {
 		BlobIndex:         0,
 		TxHash:            "0xabc",
 		FromAddress:       "0xfrom",
-		UserAttribution:   "alice",
+		UserAttribution:   "",
 		BlobSizeBytes:     1024,
 		BaseFeePerBlobGas: "10",
 		TipPerBlobGas:     "2",

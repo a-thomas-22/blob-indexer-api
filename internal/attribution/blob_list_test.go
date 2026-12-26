@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -134,19 +135,13 @@ func TestRefreshBlobList_SyncsClaimsAndReattributesExistingBlobs(t *testing.T) {
 	mock.ExpectExec("INSERT INTO blob_users").
 		WithArgs(1, testBlobListAddress, "Base", sqlmock.AnyArg(), "rollup").
 		WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec("UPDATE blobs").
-		WithArgs(1, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 2))
-	mock.ExpectExec("UPDATE mempool_blobs").
-		WithArgs(1, sqlmock.AnyArg()).
-		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE blobs").
-		WithArgs("Base", 1, testBlobListAddress, int64(100)).
-		WillReturnResult(sqlmock.NewResult(0, 2))
-	mock.ExpectExec("UPDATE mempool_blobs").
-		WithArgs("Base", 1, testBlobListAddress).
-		WillReturnResult(sqlmock.NewResult(0, 1))
+	expectQueueRelabels(mock, nil, testBlobListAddress)
 	mock.ExpectCommit()
+	expectPendingRelabels(mock, testBlobListAddress)
+	expectSenders(mock, testBlobListAddress, testBlobListAddress)
+	expectRelabelPage(mock, testBlobListAddress, relabelPageRows{rows: 2, label: "Base", updated: 2, last: true},
+		[]string{"Base"}, []int64{100}, []int64{math.MaxInt64})
+	expectFinishRelabel(mock, testBlobListAddress, "Base", 1)
 
 	if err := svc.RefreshBlobList(context.TODO()); err != nil {
 		t.Fatalf("RefreshBlobList() error = %v", err)
@@ -441,98 +436,6 @@ func TestClaimSortLessAndScore(t *testing.T) {
 	})
 }
 
-func TestSortClaimsForApplication(t *testing.T) {
-	to := int64(150)
-	claims := []Claim{
-		{Name: "high", Status: claimStatusActive, Confidence: claimConfidenceConfirmed, ValidFromBlock: 200},
-		{Name: "low", Status: claimStatusActive, Confidence: claimConfidencePossible, ValidFromBlock: 50, ValidToBlock: &to},
-		{Name: "mid", Status: claimStatusActive, Confidence: claimConfidenceProbable, ValidFromBlock: 100},
-	}
-	sortClaimsForApplication(claims)
-	if claims[0].Name != "low" || claims[1].Name != "mid" || claims[2].Name != "high" {
-		t.Fatalf("unexpected application order: %+v", claims)
-	}
-
-	tied := []Claim{
-		{Name: "later", Status: claimStatusActive, Confidence: claimConfidenceConfirmed, ValidFromBlock: 200},
-		{Name: "earlier", Status: claimStatusActive, Confidence: claimConfidenceConfirmed, ValidFromBlock: 100},
-	}
-	sortClaimsForApplication(tied)
-	if tied[0].Name != "earlier" {
-		t.Fatalf("expected earlier ValidFromBlock first when scores tie, got %+v", tied)
-	}
-}
-
-func TestUpdateBlobsForClaim(t *testing.T) {
-	ctx := context.TODO()
-
-	t.Run("open range update", func(t *testing.T) {
-		svc, mock := newMockService(t)
-		mock.ExpectExec("UPDATE blobs").
-			WithArgs("Base", 1, testBlobListAddress, int64(100)).
-			WillReturnResult(sqlmock.NewResult(0, 3))
-		claim := Claim{Address: testBlobListAddress, Name: "Base", ValidFromBlock: 100}
-		res, err := updateBlobsForClaim(ctx, svc.db, 1, claim)
-		if err != nil {
-			t.Fatalf("updateBlobsForClaim() error = %v", err)
-		}
-		if rowsAffected(res) != 3 {
-			t.Fatalf("expected 3 rows affected, got %d", rowsAffected(res))
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatalf("unmet expectations: %v", err)
-		}
-	})
-
-	t.Run("closed range update", func(t *testing.T) {
-		svc, mock := newMockService(t)
-		to := int64(200)
-		mock.ExpectExec("UPDATE blobs").
-			WithArgs("Old Base", 1, testBlobListAddress, int64(100), to).
-			WillReturnResult(sqlmock.NewResult(0, 2))
-		claim := Claim{Address: testBlobListAddress, Name: "Old Base", ValidFromBlock: 100, ValidToBlock: &to}
-		res, err := updateBlobsForClaim(ctx, svc.db, 1, claim)
-		if err != nil {
-			t.Fatalf("updateBlobsForClaim() error = %v", err)
-		}
-		if rowsAffected(res) != 2 {
-			t.Fatalf("expected 2 rows affected, got %d", rowsAffected(res))
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatalf("unmet expectations: %v", err)
-		}
-	})
-
-	t.Run("open range error", func(t *testing.T) {
-		svc, mock := newMockService(t)
-		mock.ExpectExec("UPDATE blobs").
-			WithArgs("Base", 1, testBlobListAddress, int64(100)).
-			WillReturnError(assertiveError("boom"))
-		claim := Claim{Address: testBlobListAddress, Name: "Base", ValidFromBlock: 100}
-		if _, err := updateBlobsForClaim(ctx, svc.db, 1, claim); err == nil {
-			t.Fatal("expected open range update error")
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatalf("unmet expectations: %v", err)
-		}
-	})
-
-	t.Run("closed range error", func(t *testing.T) {
-		svc, mock := newMockService(t)
-		to := int64(200)
-		mock.ExpectExec("UPDATE blobs").
-			WithArgs("Old Base", 1, testBlobListAddress, int64(100), to).
-			WillReturnError(assertiveError("boom"))
-		claim := Claim{Address: testBlobListAddress, Name: "Old Base", ValidFromBlock: 100, ValidToBlock: &to}
-		if _, err := updateBlobsForClaim(ctx, svc.db, 1, claim); err == nil {
-			t.Fatal("expected closed range update error")
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatalf("unmet expectations: %v", err)
-		}
-	})
-}
-
 type errResult struct{}
 
 func (errResult) LastInsertId() (int64, error) { return 0, errors.New("not supported") }
@@ -553,7 +456,7 @@ func TestRowsAffected(t *testing.T) {
 func TestStartBlobListRefresh(t *testing.T) {
 	t.Run("no-op when interval is zero", func(t *testing.T) {
 		svc := NewService(nil)
-		svc.startBlobListRefresh(context.TODO())
+		svc.startBlobListRefresh(context.TODO(), false)
 		if svc.refreshing {
 			t.Fatal("expected no background goroutine when interval is zero")
 		}
@@ -568,10 +471,10 @@ func TestStartBlobListRefresh(t *testing.T) {
 			RequestTimeout:  10 * time.Millisecond,
 		})
 		ctx, cancel := context.WithCancel(context.Background())
-		svc.startBlobListRefresh(ctx)
+		svc.startBlobListRefresh(ctx, false)
 
 		// Already-running guard returns early without spawning another.
-		svc.startBlobListRefresh(ctx)
+		svc.startBlobListRefresh(ctx, false)
 
 		// Let the ticker fire at least once so the error branch is exercised.
 		time.Sleep(50 * time.Millisecond)
@@ -646,8 +549,8 @@ func TestSyncBlobListClaims_ReconcilesBlobUsersWhenClaimExpiresThenDrops(t *test
 		t.Fatalf("expected no current users past valid_to_block, got %d", stats.CurrentUsers)
 	}
 
-	// Refresh 2: the artifact drops the claim entirely. Per-blob attribution is
-	// cleared, and the reconcile still targets blob-list-owned rows so a row
+	// Refresh 2: the artifact drops the claim entirely. The address is
+	// queued for relabeling, and the reconcile still targets blob-list-owned rows so a row
 	// that survived an earlier release cannot outlive its claim.
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT chain_id, source, address").
@@ -662,12 +565,7 @@ func TestSyncBlobListClaims_ReconcilesBlobUsersWhenClaimExpiresThenDrops(t *test
 	mock.ExpectExec("DELETE FROM blob_users").
 		WithArgs(1, blobListUserDescriptionPrefix, pq.Array([]string{})).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE blobs").
-		WithArgs(1, pq.Array([]string{testBlobListAddress})).
-		WillReturnResult(sqlmock.NewResult(0, 2))
-	mock.ExpectExec("UPDATE mempool_blobs").
-		WithArgs(1, pq.Array([]string{testBlobListAddress})).
-		WillReturnResult(sqlmock.NewResult(0, 0))
+	expectQueueRelabels(mock, nil, testBlobListAddress)
 	mock.ExpectCommit()
 
 	stats, err = svc.syncBlobListClaims(ctx, nil)
@@ -677,8 +575,8 @@ func TestSyncBlobListClaims_ReconcilesBlobUsersWhenClaimExpiresThenDrops(t *test
 	if stats.BlobUsersDeleted != 1 {
 		t.Fatalf("expected the dropped claim's blob_users row to be deleted, got %d deletions", stats.BlobUsersDeleted)
 	}
-	if stats.BlobsCleared != 2 {
-		t.Fatalf("expected 2 blob attributions cleared, got %d", stats.BlobsCleared)
+	if stats.ChangedAddresses != 1 {
+		t.Fatalf("expected the dropped address to be queued, got %d changed", stats.ChangedAddresses)
 	}
 
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -722,15 +620,7 @@ func TestSyncBlobListClaims_SkipsReconcileWithoutATip(t *testing.T) {
 			claimConfidenceConfirmed, claimStatusActive, int64(100), nil).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 	// No DELETE FROM blob_users: any such statement fails the ordered mock.
-	mock.ExpectExec("UPDATE blobs").
-		WithArgs(1, pq.Array([]string{testBlobListAddress})).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("UPDATE mempool_blobs").
-		WithArgs(1, pq.Array([]string{testBlobListAddress})).
-		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("UPDATE blobs").
-		WithArgs("Base", 1, testBlobListAddress, int64(100)).
-		WillReturnResult(sqlmock.NewResult(0, 0))
+	expectQueueRelabels(mock, nil, testBlobListAddress)
 	mock.ExpectCommit()
 
 	stats, err := svc.syncBlobListClaims(context.TODO(), []Claim{claim})
