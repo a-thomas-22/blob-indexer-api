@@ -139,7 +139,7 @@ func TestRefreshBlobList_SyncsClaimsAndReattributesExistingBlobs(t *testing.T) {
 	mock.ExpectCommit()
 	expectPendingRelabels(mock, testBlobListAddress)
 	expectSenders(mock, testBlobListAddress, testBlobListAddress)
-	expectRelabelPage(mock, testBlobListAddress, relabelPageRows{rows: 2, label: "Base", updated: 2, last: true},
+	expectRelabelPage(mock, testBlobListAddress, relabelPageRows{updated: 2, last: true},
 		[]string{"Base"}, []int64{100}, []int64{math.MaxInt64})
 	expectFinishRelabel(mock, testBlobListAddress, "Base", 1)
 
@@ -211,8 +211,8 @@ func TestRefreshBlobList_PropagatesFetchError(t *testing.T) {
 }
 
 func TestRefreshBlobList_NotFoundIsSkippedWithoutSync(t *testing.T) {
-	// A chain the blob-list does not cover (404) must be a no-op: no DB access,
-	// no error, and existing runtime claims left untouched.
+	// A chain the blob-list does not cover (404) must sync nothing: no error,
+	// existing runtime claims left untouched, and only the queue looked at.
 	svc, mock := newMockService(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -239,10 +239,11 @@ func TestRefreshBlobList_NotFoundIsSkippedWithoutSync(t *testing.T) {
 		RequestTimeout: time.Second,
 	})
 
+	expectPendingRelabels(mock)
 	if err := svc.RefreshBlobList(context.TODO()); err != nil {
 		t.Fatalf("RefreshBlobList() on 404 error = %v, want nil", err)
 	}
-	// No DB expectations were registered, so any query would fail the mock.
+	// Any query beyond the queue lookup would fail the mock.
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("unmet expectations: %v", err)
 	}
@@ -454,12 +455,10 @@ func TestRowsAffected(t *testing.T) {
 }
 
 func TestStartBlobListRefresh(t *testing.T) {
-	t.Run("no-op when interval is zero", func(t *testing.T) {
+	t.Run("stops by itself when interval is zero", func(t *testing.T) {
 		svc := NewService(nil)
-		svc.startBlobListRefresh(context.TODO(), false)
-		if svc.refreshing {
-			t.Fatal("expected no background goroutine when interval is zero")
-		}
+		svc.startBlobListRefresh(context.TODO())
+		svc.Wait()
 	})
 
 	t.Run("starts goroutine that exits on ctx cancel", func(t *testing.T) {
@@ -471,16 +470,15 @@ func TestStartBlobListRefresh(t *testing.T) {
 			RequestTimeout:  10 * time.Millisecond,
 		})
 		ctx, cancel := context.WithCancel(context.Background())
-		svc.startBlobListRefresh(ctx, false)
+		svc.startBlobListRefresh(ctx)
 
 		// Already-running guard returns early without spawning another.
-		svc.startBlobListRefresh(ctx, false)
+		svc.startBlobListRefresh(ctx)
 
 		// Let the ticker fire at least once so the error branch is exercised.
 		time.Sleep(50 * time.Millisecond)
 		cancel()
-		// Give the goroutine time to observe the cancellation.
-		time.Sleep(20 * time.Millisecond)
+		svc.Wait()
 	})
 }
 
@@ -550,8 +548,8 @@ func TestSyncBlobListClaims_ReconcilesBlobUsersWhenClaimExpiresThenDrops(t *test
 	}
 
 	// Refresh 2: the artifact drops the claim entirely. The address is
-	// queued for relabeling, and the reconcile still targets blob-list-owned rows so a row
-	// that survived an earlier release cannot outlive its claim.
+	// queued for relabeling, and the reconcile still targets blob-list-owned rows so a row that
+	// survived an earlier release cannot outlive its claim.
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT chain_id, source, address").
 		WithArgs(1, blobListSource).

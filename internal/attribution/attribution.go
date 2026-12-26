@@ -21,6 +21,8 @@ type Service struct {
 	knownUsers   map[string]string
 	knownUsersMu sync.RWMutex
 	claimsByAddr map[string][]Claim
+	// claimsLoaded tells an empty claim set from one never loaded.
+	claimsLoaded bool
 	claimsMu     sync.RWMutex
 	blobList     BlobListConfig
 	refreshMu    sync.Mutex
@@ -29,6 +31,7 @@ type Service struct {
 	writeLock        func() (unlock func())
 	relabelBatchRows int
 	relabelPause     time.Duration
+	background       sync.WaitGroup
 	// Network ID
 	networkID int
 }
@@ -67,13 +70,17 @@ func (s *Service) Initialize(ctx context.Context) error {
 	logger.Info("Initializing attribution service", zap.Int("chain_id", s.networkID))
 
 	if s.blobList.Enabled {
-		synced, err := s.refreshBlobListClaims(ctx)
-		if err != nil {
+		if err := s.loadStoredClaims(ctx); err != nil {
+			logger.Error("Failed to load stored attributions",
+				zap.Int("chain_id", s.networkID),
+				zap.Error(err))
+		}
+		if err := s.refreshBlobListClaims(ctx); err != nil {
 			logger.Error("Failed to refresh blob-list attributions",
 				zap.Int("chain_id", s.networkID),
 				zap.Error(err))
 		}
-		s.startBlobListRefresh(ctx, synced)
+		s.startBlobListRefresh(ctx)
 	}
 
 	s.knownUsersMu.Lock()
@@ -84,6 +91,12 @@ func (s *Service) Initialize(ctx context.Context) error {
 		zap.Int("chain_id", s.networkID),
 		zap.Int("known_users", knownUsersCount))
 	return nil
+}
+
+// Wait blocks until the background work has stopped. Cancel the context given
+// to Initialize first.
+func (s *Service) Wait() {
+	s.background.Wait()
 }
 
 // SetChainID sets the chain ID (canonical network key) for the service.

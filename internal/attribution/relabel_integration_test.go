@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jmoiron/sqlx"
 
@@ -70,7 +71,7 @@ func applyClaims(ctx context.Context, svc *Service, claims []Claim) error {
 	if err != nil {
 		return err
 	}
-	svc.setClaims(claims, stats.CurrentBlock)
+	svc.publishClaims(claims, stats.CurrentBlock)
 	return svc.relabelPending(ctx)
 }
 
@@ -153,6 +154,7 @@ func TestRelabel_LabelsEveryBlobAndAggregate(t *testing.T) {
 			blob_size_bytes, base_fee_per_blob_gas, tip_per_blob_gas, total_cost_wei, timestamp)
 		VALUES (1, '0xpending', 0, $1, '', 131072, 10, 2, 100, NOW())
 	`, relabelSenderAddress)
+	mustExec(t, conn, "INSERT INTO indexed_blocks (chain_id, block_number, block_hash, parent_hash) VALUES (1, 60, '0xh', '0xp')")
 	// Seven rows a page against five a block: pages end mid-block.
 	svc := relabelTestService(conn, 7)
 
@@ -191,10 +193,10 @@ func TestRelabel_ResumesAfterInterruption(t *testing.T) {
 	interrupted := relabelTestService(conn, 10)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	pages := 0
+	locks := 0 // one to publish the claims, then one a page
 	interrupted.UseWriteLock(func() func() {
-		pages++
-		if pages == 3 {
+		locks++
+		if locks == 4 {
 			cancel()
 		}
 		return func() {}
@@ -265,33 +267,183 @@ func TestRelabel_RunsBesideLiveInserts(t *testing.T) {
 	}
 }
 
-// TestDeferredUserStatsRefresh pins migration 000022: the rescan is skipped
+// TestRelabel_KeepsCurrentNameWhileHistoryChanges stops a rename of an old
+// window partway: the sender must not take the old window's name meanwhile.
+func TestRelabel_KeepsCurrentNameWhileHistoryChanges(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 60, 2)
+	end := int64(30)
+	svc := relabelTestService(conn, 10)
+	if err := applyClaims(context.Background(), svc, []Claim{relabelClaim("Old", 0, &end), relabelClaim("New", 31, nil)}); err != nil {
+		t.Fatalf("label: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	locks := 0
+	svc.UseWriteLock(func() func() {
+		locks++
+		if locks == 3 {
+			cancel()
+		}
+		return func() {}
+	})
+	renamed := []Claim{relabelClaim("Older", 0, &end), relabelClaim("New", 31, nil)}
+	if err := applyClaims(ctx, svc, renamed); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted rename error = %v, want context.Canceled", err)
+	}
+	var label string
+	if err := conn.Get(&label, "SELECT user_attribution FROM blob_user_stats"); err != nil || label != "New" {
+		t.Fatalf("sender label mid-walk = %q (err %v), want New", label, err)
+	}
+
+	resumed := relabelTestService(conn, 10)
+	if err := applyClaims(context.Background(), resumed, renamed); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	assertLabels(t, conn, resumed, "New")
+}
+
+// TestRelabel_FinishesRollupsAnEarlierWalkLeft interrupts one relabel inside a
+// day and then changes the claims so that no blob is wrong any more, only the
+// day's rollup label.
+func TestRelabel_FinishesRollupsAnEarlierWalkLeft(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 20, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	svc := relabelTestService(conn, 5)
+	locks := 0
+	svc.UseWriteLock(func() func() {
+		locks++
+		if locks == 2 {
+			cancel()
+		}
+		return func() {}
+	})
+	if err := applyClaims(ctx, svc, []Claim{relabelClaim("Rollup", 0, nil)}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted relabel error = %v, want context.Canceled", err)
+	}
+	end := int64(5)
+	resumed := relabelTestService(conn, 5)
+	if err := applyClaims(context.Background(), resumed, []Claim{relabelClaim("Rollup", 0, &end)}); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	assertLabels(t, conn, resumed, "Rollup")
+}
+
+// TestRelabel_CoversFineRollups uses blobs from the last hours, which also
+// have one-minute buckets.
+func TestRelabel_CoversFineRollups(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 30, 3)
+	mustExec(t, conn, "UPDATE blobs SET timestamp = (NOW() AT TIME ZONE 'UTC') - (31 - block_number) * INTERVAL '20 seconds'")
+	svc := relabelTestService(conn, 7)
+	end := int64(12)
+	for _, step := range []struct {
+		claims []Claim
+		label  string
+	}{
+		{[]Claim{relabelClaim("Old", 0, &end), relabelClaim("New", 13, nil)}, "New"},
+		{[]Claim{relabelClaim("Old", 0, &end)}, "Old"},
+		{nil, ""},
+	} {
+		if err := applyClaims(context.Background(), svc, step.claims); err != nil {
+			t.Fatalf("relabel to %q: %v", step.label, err)
+		}
+		assertLabels(t, conn, svc, step.label)
+	}
+	var fine int
+	if err := conn.Get(&fine, "SELECT COUNT(*) FROM blob_chart_rollups WHERE bucket_seconds = 60"); err != nil || fine == 0 {
+		t.Fatalf("expected one-minute buckets, got %d (err %v)", fine, err)
+	}
+}
+
+// TestRelabel_SeesRowsFilledInBehindTheWalk adds labeled history between two
+// pages, as a reindex does; the sender's label must not come from the walk.
+func TestRelabel_SeesRowsFilledInBehindTheWalk(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "stale", 21, 60, 1)
+	svc := relabelTestService(conn, 10)
+	locks := 0
+	svc.UseWriteLock(func() func() {
+		locks++
+		if locks == 4 {
+			seedSenderBlocks(t, conn, relabelSenderAddress, "Rollup", 1, 20, 1)
+		}
+		return func() {}
+	})
+	end := int64(20)
+	if err := applyClaims(context.Background(), svc, []Claim{relabelClaim("Rollup", 0, &end)}); err != nil {
+		t.Fatalf("relabel: %v", err)
+	}
+	assertLabels(t, conn, svc, "Rollup")
+}
+
+// TestPublishClaims_WaitsForBlocksLabeledFromOldClaims commits a sender's
+// first block, labeled from the old claims, while new claims are published.
+// The relabel finds senders in blob_user_stats, so it must not look before
+// that block has committed.
+func TestPublishClaims_WaitsForBlocksLabeledFromOldClaims(t *testing.T) {
+	conn := relabelTestDB(t)
+	svc := relabelTestService(conn, 10)
+	var writes sync.Mutex
+	lock := func() func() { writes.Lock(); return writes.Unlock }
+	svc.UseWriteLock(lock)
+	claims := []Claim{relabelClaim("Rollup", 0, nil)}
+	stats, err := svc.syncBlobListClaims(context.Background(), claims)
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+
+	unlock := lock()
+	oldLabel := svc.GetUserAttributionForBlock(relabelSenderAddress, 1)
+	done := make(chan error, 1)
+	go func() {
+		svc.publishClaims(claims, stats.CurrentBlock)
+		done <- svc.relabelPending(context.Background())
+	}()
+	time.Sleep(100 * time.Millisecond)
+	seedSenderBlocks(t, conn, relabelSenderAddress, oldLabel, 1, 1, 1)
+	unlock()
+	if err := <-done; err != nil {
+		t.Fatalf("relabel: %v", err)
+	}
+	assertLabels(t, conn, svc, "Rollup")
+}
+
+// TestRelabelingSwitch pins migration 000023: the aggregates are left alone
 // only inside a transaction that asks for it.
-func TestDeferredUserStatsRefresh(t *testing.T) {
+func TestRelabelingSwitch(t *testing.T) {
 	conn := relabelTestDB(t)
 	conn.SetMaxOpenConns(1)
 	seedSenderBlocks(t, conn, relabelSenderAddress, "Rollup", 1, 3, 1)
-	label := func() (label string) {
+	labels := func() (labels string) {
 		t.Helper()
-		if err := conn.Get(&label, "SELECT user_attribution FROM blob_user_stats"); err != nil {
-			t.Fatalf("read label: %v", err)
+		if err := conn.Get(&labels, `
+			SELECT string_agg(DISTINCT user_attribution, ',') FROM (
+				SELECT user_attribution FROM blob_user_stats
+				UNION ALL SELECT user_attribution FROM blob_chart_rollups
+			) aggregates
+		`); err != nil {
+			t.Fatalf("read labels: %v", err)
 		}
-		return label
+		return labels
 	}
 
 	tx := conn.MustBegin()
-	tx.MustExec("SET LOCAL blob_indexer.defer_user_stats_refresh = 'on'")
+	tx.MustExec("SET LOCAL blob_indexer.relabeling = 'on'")
 	tx.MustExec("UPDATE blobs SET user_attribution = ''")
 	if err := tx.Commit(); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
-	if got := label(); got != "Rollup" {
-		t.Fatalf("deferred clear changed the sender label to %q", got)
+	if got := labels(); got != "Rollup" {
+		t.Fatalf("aggregate labels changed to %q under the switch", got)
 	}
 
 	mustExec(t, conn, "UPDATE blobs SET user_attribution = 'Rollup'")
 	mustExec(t, conn, "UPDATE blobs SET user_attribution = ''")
-	if got := label(); got != "" {
-		t.Fatalf("a later clear on the same connection left the sender label %q", got)
+	if got := labels(); got != "" {
+		t.Fatalf("aggregates not maintained after the switch: %q", got)
 	}
 }

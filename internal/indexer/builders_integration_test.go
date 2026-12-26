@@ -175,7 +175,7 @@ func TestIntegrationPromotionCopiesFirstSeenAt(t *testing.T) {
 	pending := integrationBlob(models.PendingBlockNumber, 0, "0xpromoted", "0xsender", false)
 	pending.Nonce = 4
 	pending.Timestamp = firstSeen
-	if err := idx.insertPendingBlobs([]models.Blob{pending}); err != nil {
+	if err := idx.insertPendingBlobs([]models.Blob{pending}, 0); err != nil {
 		t.Fatalf("insertPendingBlobs() error = %v", err)
 	}
 
@@ -234,8 +234,8 @@ func TestIntegrationPromotionCopiesFirstSeenAt(t *testing.T) {
 	bump.Timestamp = firstSeen
 	bumpTip, bumpBlobFee := "5", "50"
 	bump.MaxPriorityFeePerGas, bump.MaxFeePerBlobGas = &bumpTip, &bumpBlobFee
-	if err := idx.insertPendingBlobs([]models.Blob{bump}); err != nil {
-		t.Fatalf("insertPendingBlobs(bump) error = %v", err)
+	if err := idx.insertPendingBlobs([]models.Blob{bump}, 0); err != nil {
+		t.Fatalf("insertPendingBlobs(bump, 0) error = %v", err)
 	}
 	winner := integrationBlob(201, 0, "0xwinner", "0xbumper", true)
 	winner.Nonce = 11
@@ -290,8 +290,8 @@ func TestIntegrationPendingReplacementRecordsFeeContext(t *testing.T) {
 	original.Timestamp = firstSeen
 	origTip, origBlobFee := "2", "20"
 	original.MaxPriorityFeePerGas, original.MaxFeePerBlobGas = &origTip, &origBlobFee
-	if err := idx.insertPendingBlobs([]models.Blob{original}); err != nil {
-		t.Fatalf("insertPendingBlobs(original) error = %v", err)
+	if err := idx.insertPendingBlobs([]models.Blob{original}, 0); err != nil {
+		t.Fatalf("insertPendingBlobs(original, 0) error = %v", err)
 	}
 
 	bump := integrationBlob(models.PendingBlockNumber, 0, "0xbump", "0xsender", false)
@@ -299,8 +299,8 @@ func TestIntegrationPendingReplacementRecordsFeeContext(t *testing.T) {
 	bump.Timestamp = firstSeen.Add(time.Minute)
 	bumpTip, bumpBlobFee := "12", "60"
 	bump.MaxPriorityFeePerGas, bump.MaxFeePerBlobGas = &bumpTip, &bumpBlobFee
-	if err := idx.insertPendingBlobs([]models.Blob{bump}); err != nil {
-		t.Fatalf("insertPendingBlobs(bump) error = %v", err)
+	if err := idx.insertPendingBlobs([]models.Blob{bump}, 0); err != nil {
+		t.Fatalf("insertPendingBlobs(bump, 0) error = %v", err)
 	}
 
 	var row struct {
@@ -344,7 +344,7 @@ func seedPendingCandidate(t *testing.T, idx *Indexer, txHash, sender string, non
 		b.MaxPriorityFeePerGas = &tipCopy
 		blobs = append(blobs, b)
 	}
-	if err := idx.insertPendingBlobs(blobs); err != nil {
+	if err := idx.insertPendingBlobs(blobs, 0); err != nil {
 		t.Fatalf("insertPendingBlobs(%s) error = %v", txHash, err)
 	}
 	setPendingLastSeen(t, idx, txHash, time.Now().UTC())
@@ -922,7 +922,7 @@ func TestIntegrationSuppressedPendingStillRecordsFirstSeen(t *testing.T) {
 	pending := integrationBlob(models.PendingBlockNumber, 0, "0xraced", "0xs1", false)
 	pending.Nonce = 7
 	pending.Timestamp = observed
-	if err := idx.insertPendingBlobs([]models.Blob{pending}); err != nil {
+	if err := idx.insertPendingBlobs([]models.Blob{pending}, 0); err != nil {
 		t.Fatalf("insertPendingBlobs(): %v", err)
 	}
 
@@ -952,8 +952,8 @@ func TestIntegrationSuppressedPendingStillRecordsFirstSeen(t *testing.T) {
 
 	late := pending
 	late.Timestamp = timestamp.Add(-time.Second)
-	if err := idx.insertPendingBlobs([]models.Blob{late}); err != nil {
-		t.Fatalf("insertPendingBlobs(late): %v", err)
+	if err := idx.insertPendingBlobs([]models.Blob{late}, 0); err != nil {
+		t.Fatalf("insertPendingBlobs(late, 0): %v", err)
 	}
 	if err := idx.db.GetContext(ctx, &row,
 		"SELECT first_seen_at FROM blobs WHERE chain_id = $1 AND block_number = 600 AND blob_index = 0",

@@ -244,7 +244,7 @@ func TestIntegrationInsertPendingBlobsUpsert(t *testing.T) {
 
 	// First poll: one multi-row upsert into mempool_blobs at the per-tx
 	// blob ordinals 0..N-1.
-	if err := idx.insertPendingBlobs(pending); err != nil {
+	if err := idx.insertPendingBlobs(pending, 0); err != nil {
 		t.Fatalf("insertPendingBlobs() first poll error = %v", err)
 	}
 
@@ -268,7 +268,7 @@ func TestIntegrationInsertPendingBlobsUpsert(t *testing.T) {
 	pending[1].TipPerBlobGas = "7"
 	pending[0].Timestamp = reobserved
 	pending[1].Timestamp = reobserved
-	if err := idx.insertPendingBlobs(pending); err != nil {
+	if err := idx.insertPendingBlobs(pending, 0); err != nil {
 		t.Fatalf("insertPendingBlobs() second poll error = %v", err)
 	}
 
@@ -311,7 +311,7 @@ func TestIntegrationInsertPendingBlobsUpsert(t *testing.T) {
 	}
 
 	// A poll that sees fewer blobs for the tx trims the surplus ordinals.
-	if err := idx.insertPendingBlobs(pending[:1]); err != nil {
+	if err := idx.insertPendingBlobs(pending[:1], 0); err != nil {
 		t.Fatalf("insertPendingBlobs() shrink poll error = %v", err)
 	}
 	if err := database.SelectContext(ctx, &indices,
@@ -356,7 +356,7 @@ func TestIntegrationInsertPendingBlobsUpsert(t *testing.T) {
 	if pendingLeft != 0 {
 		t.Fatalf("expected promotion to clear mempool_blobs, got %d rows", pendingLeft)
 	}
-	if err := idx.insertPendingBlobs(pending[:1]); err != nil {
+	if err := idx.insertPendingBlobs(pending[:1], 0); err != nil {
 		t.Fatalf("insertPendingBlobs() post-confirm poll error = %v", err)
 	}
 	if err := database.GetContext(ctx, &pendingLeft,
@@ -395,7 +395,7 @@ func TestIntegrationMempoolReplacementCleanup(t *testing.T) {
 			b.Nonce = nonce
 			blobs = append(blobs, b)
 		}
-		if err := idx.insertPendingBlobs(blobs); err != nil {
+		if err := idx.insertPendingBlobs(blobs, 0); err != nil {
 			t.Fatalf("insertPendingBlobs(%s) error = %v", txHash, err)
 		}
 	}
