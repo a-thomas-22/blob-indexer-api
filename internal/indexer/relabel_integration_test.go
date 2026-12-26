@@ -47,4 +47,16 @@ func TestIntegrationInsertUsesClaimsPublishedAfterFetch(t *testing.T) {
 	if label != "New Name" {
 		t.Fatalf("label = %q, want New Name", label)
 	}
+
+	pending := integrationBlob(models.PendingBlockNumber, 0, "0xpendingfetch", sender, false)
+	pending.UserAttribution = "Old Name"
+	if err := idx.insertPendingBlobs([]models.Blob{pending}, 701); err != nil {
+		t.Fatalf("insertPendingBlobs() error = %v", err)
+	}
+	if err := database.Get(&label, "SELECT user_attribution FROM mempool_blobs WHERE chain_id = $1 AND tx_hash = '0xpendingfetch'", integrationChainID); err != nil {
+		t.Fatalf("read pending label: %v", err)
+	}
+	if label != "New Name" {
+		t.Fatalf("pending label = %q, want New Name", label)
+	}
 }

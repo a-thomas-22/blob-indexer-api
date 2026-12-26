@@ -1483,7 +1483,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(1, 1))
 		mock.ExpectCommit()
 
-		if err := idx.insertPendingBlobs([]models.Blob{blob}); err != nil {
+		if err := idx.insertPendingBlobs([]models.Blob{blob}, 0); err != nil {
 			t.Fatalf("insertPendingBlobs() error = %v", err)
 		}
 	})
@@ -1523,7 +1523,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(int64(len(blobs)), int64(len(blobs))))
 		mock.ExpectCommit()
 
-		if err := idx.insertPendingBlobs(blobs); err != nil {
+		if err := idx.insertPendingBlobs(blobs, 0); err != nil {
 			t.Fatalf("insertPendingBlobs() error = %v", err)
 		}
 	})
@@ -1545,7 +1545,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 
-		if err := idx.insertPendingBlobs([]models.Blob{blob}); err != nil {
+		if err := idx.insertPendingBlobs([]models.Blob{blob}, 0); err != nil {
 			t.Fatalf("insertPendingBlobs() error = %v", err)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
@@ -1567,7 +1567,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnError(errors.New("update failed"))
 		mock.ExpectRollback()
 
-		err := idx.insertPendingBlobs([]models.Blob{blob})
+		err := idx.insertPendingBlobs([]models.Blob{blob}, 0)
 		if err == nil || !strings.Contains(err.Error(), "failed to record first-seen time") {
 			t.Fatalf("expected a wrapped first-seen error, got %v", err)
 		}
@@ -1588,7 +1588,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnError(errors.New("superseded delete failed"))
 		mock.ExpectRollback()
 
-		err := idx.insertPendingBlobs([]models.Blob{blob})
+		err := idx.insertPendingBlobs([]models.Blob{blob}, 0)
 		if err == nil || !strings.Contains(err.Error(), "failed to delete superseded pending blobs") {
 			t.Fatalf("expected wrapped superseded delete error, got %v", err)
 		}
@@ -1612,7 +1612,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnError(errors.New("trim failed"))
 		mock.ExpectRollback()
 
-		err := idx.insertPendingBlobs([]models.Blob{blob})
+		err := idx.insertPendingBlobs([]models.Blob{blob}, 0)
 		if err == nil || !strings.Contains(err.Error(), "failed to trim surplus pending blobs") {
 			t.Fatalf("expected wrapped trim error, got %v", err)
 		}
@@ -1638,7 +1638,7 @@ func TestInsertPendingBlobs(t *testing.T) {
 			WillReturnError(errors.New("insert failed"))
 		mock.ExpectRollback()
 
-		err := idx.insertPendingBlobs([]models.Blob{blob})
+		err := idx.insertPendingBlobs([]models.Blob{blob}, 0)
 		if err == nil || !strings.Contains(err.Error(), "failed to insert pending blobs") {
 			t.Fatalf("expected wrapped insert error, got %v", err)
 		}

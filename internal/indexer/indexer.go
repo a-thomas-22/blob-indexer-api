@@ -858,6 +858,9 @@ func (i *Indexer) Stop() {
 
 	// Wait for all goroutines to finish
 	i.wg.Wait()
+	if i.attribution != nil {
+		i.attribution.Wait()
+	}
 
 	logger.Info("Indexer stopped", zap.String("network", i.network.Name))
 }
@@ -1599,7 +1602,7 @@ func (i *Indexer) processPendingTransaction(hash common.Hash) {
 		return
 	}
 
-	if err := i.insertPendingBlobs(pendingBlobs); err != nil {
+	if err := i.insertPendingBlobs(pendingBlobs, int64(latestBlockNum)); err != nil {
 		logger.Error("Failed to insert pending blob records",
 			zap.String("network", i.network.Name),
 			zap.String("tx_hash", hash.Hex()),
@@ -2999,7 +3002,7 @@ func (i *Indexer) processPendingTransactions() error {
 			continue
 		}
 
-		if err := i.insertPendingBlobs(pendingBlobs); err != nil {
+		if err := i.insertPendingBlobs(pendingBlobs, int64(latestBlockNum)); err != nil {
 			logger.Error("Failed to insert pending blob records",
 				zap.String("network", i.network.Name),
 				zap.String("tx_hash", tx.Hash().Hex()),
@@ -3020,7 +3023,10 @@ func (i *Indexer) processPendingTransactions() error {
 // tx's blob count shrank, surplus rows are trimmed first. If the tx is already
 // confirmed, or already recorded as replaced in blob_replacements, the call is
 // a no-op.
-func (i *Indexer) insertPendingBlobs(blobs []models.Blob) error {
+//
+// The rows are labeled here, under the write lock and as of head, for the same
+// reason insertBlockData does it.
+func (i *Indexer) insertPendingBlobs(blobs []models.Blob, head int64) error {
 	if len(blobs) == 0 {
 		return nil
 	}
@@ -3029,6 +3035,13 @@ func (i *Indexer) insertPendingBlobs(blobs []models.Blob) error {
 
 	unlockWrites := i.lockDBWrites()
 	defer unlockWrites()
+
+	if i.attribution != nil {
+		label := i.attribution.GetUserAttributionForBlock(blobs[0].FromAddress, head)
+		for idx := range blobs {
+			blobs[idx].UserAttribution = label
+		}
+	}
 
 	tx, err := i.db.BeginTxx(i.ctx, nil)
 	if err != nil {

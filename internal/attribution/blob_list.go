@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jmoiron/sqlx"
 	"github.com/lib/pq"
 	"go.uber.org/zap"
 
@@ -110,21 +111,47 @@ type blobListSyncStats struct {
 // large artifact change the relabel can take hours; it runs in small
 // transactions and resumes on the next refresh if interrupted.
 func (s *Service) RefreshBlobList(ctx context.Context) error {
-	synced, err := s.refreshBlobListClaims(ctx)
-	if err != nil || !synced {
+	if !s.blobList.Enabled {
+		return nil
+	}
+	refreshErr := s.refreshBlobListClaims(ctx)
+	// The queue belongs to the claims already published, so a failed fetch is
+	// no reason to leave it for another interval.
+	return errors.Join(refreshErr, s.relabelPending(ctx))
+}
+
+// loadStoredClaims publishes the claims from the last successful sync. Startup
+// needs them when the artifact cannot be fetched: blobs indexed without claims
+// are stored unlabeled, and the next sync sees no change to correct them by.
+func (s *Service) loadStoredClaims(ctx context.Context) error {
+	if s.db == nil {
+		return nil
+	}
+	claims, err := queryBlobListClaims(ctx, s.db, s.networkID)
+	if err != nil {
 		return err
 	}
-	return s.relabelPending(ctx)
+	head, err := queryAttributionHead(ctx, s.db, s.networkID)
+	if err != nil {
+		return err
+	}
+	s.publishClaims(claims, head)
+	return nil
+}
+
+// publishClaims swaps in new claims under the write lock, so that every block
+// labeled from the old ones has committed before the relabel looks for it.
+func (s *Service) publishClaims(claims []Claim, currentBlock int64) {
+	defer s.lockWrites()()
+	s.setClaims(claims, currentBlock)
 }
 
 // refreshBlobListClaims fetches the artifact, stores its claims, and publishes
-// them to the runtime mappings. It reports false when there was no artifact to
-// sync, in which case the runtime claims are not current and nothing may be
-// relabeled from them.
-func (s *Service) refreshBlobListClaims(ctx context.Context) (bool, error) {
+// them to the runtime mappings.
+func (s *Service) refreshBlobListClaims(ctx context.Context) error {
 	cfg := s.blobList.withDefaults()
 	if !cfg.Enabled {
-		return false, nil
+		return nil
 	}
 
 	claims, err := s.fetchBlobListClaims(ctx, cfg)
@@ -138,9 +165,9 @@ func (s *Service) refreshBlobListClaims(ctx context.Context) (bool, error) {
 			logger.Warn("No blob-list attribution artifact for chain; skipping refresh (verify base URL if this chain should be covered)",
 				zap.Int("chain_id", s.networkID),
 				zap.String("url", s.blobListURL(cfg)))
-			return false, nil
+			return nil
 		}
-		return false, err
+		return err
 	}
 
 	stats := blobListSyncStats{Claims: len(claims)}
@@ -150,11 +177,11 @@ func (s *Service) refreshBlobListClaims(ctx context.Context) (bool, error) {
 			return err
 		})
 		if err != nil {
-			return false, err
+			return err
 		}
 	}
 
-	s.setClaims(claims, stats.CurrentBlock)
+	s.publishClaims(claims, stats.CurrentBlock)
 
 	logger.Info("Blob-list attributions refreshed",
 		zap.Int("chain_id", s.networkID),
@@ -164,16 +191,13 @@ func (s *Service) refreshBlobListClaims(ctx context.Context) (bool, error) {
 		zap.Int64("blob_users_deleted", stats.BlobUsersDeleted),
 		zap.Int64("blob_users_upserted", stats.BlobUsersUpserted))
 
-	return true, nil
+	return nil
 }
 
-// startBlobListRefresh runs the background work: first the relabel the startup
-// refresh queued, when relabel is set, then a refresh every interval.
-func (s *Service) startBlobListRefresh(ctx context.Context, relabel bool) {
+// startBlobListRefresh runs the background work: first whatever relabel is
+// queued, then a refresh every interval. Wait returns once it has stopped.
+func (s *Service) startBlobListRefresh(ctx context.Context) {
 	interval := s.blobList.RefreshInterval
-	if interval <= 0 && !relabel {
-		return
-	}
 
 	s.refreshMu.Lock()
 	if s.refreshing {
@@ -183,13 +207,13 @@ func (s *Service) startBlobListRefresh(ctx context.Context, relabel bool) {
 	s.refreshing = true
 	s.refreshMu.Unlock()
 
+	s.background.Add(1)
 	go func() {
-		if relabel {
-			if err := s.relabelPending(ctx); err != nil && ctx.Err() == nil {
-				logger.Error("Failed to relabel blobs",
-					zap.Int("chain_id", s.networkID),
-					zap.Error(err))
-			}
+		defer s.background.Done()
+		if err := s.relabelPending(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("Failed to relabel blobs",
+				zap.Int("chain_id", s.networkID),
+				zap.Error(err))
 		}
 		if interval <= 0 {
 			return
@@ -302,6 +326,7 @@ func (s *Service) setClaims(claims []Claim, currentBlock ...int64) {
 
 	s.claimsMu.Lock()
 	s.claimsByAddr = claimsByAddr
+	s.claimsLoaded = true
 	s.claimsMu.Unlock()
 
 	s.knownUsersMu.Lock()
@@ -429,6 +454,30 @@ func claimsByAddress(claims []Claim) map[string][]Claim {
 	return byAddress
 }
 
+func queryBlobListClaims(ctx context.Context, q sqlx.QueryerContext, networkID int) ([]Claim, error) {
+	var claims []Claim
+	if err := sqlx.SelectContext(ctx, q, &claims, `
+		SELECT chain_id, source, address, entity_id, name, category, role, confidence, status, valid_from_block, valid_to_block
+		FROM blob_attribution_claims
+		WHERE chain_id = $1 AND source = $2
+	`, networkID, blobListSource); err != nil {
+		return nil, fmt.Errorf("failed to load stored blob-list claims: %w", err)
+	}
+	return claims, nil
+}
+
+func queryAttributionHead(ctx context.Context, q sqlx.QueryerContext, networkID int) (int64, error) {
+	var head int64
+	if err := sqlx.GetContext(ctx, q, &head, `
+		SELECT COALESCE(MAX(block_number), -1)
+		FROM blobs
+		WHERE chain_id = $1 AND block_number >= 0
+	`, networkID); err != nil {
+		return 0, fmt.Errorf("failed to load latest attribution block: %w", err)
+	}
+	return head, nil
+}
+
 // syncBlobListClaims stores the artifact's claims and the blob_users names
 // derived from them, and queues the addresses whose blobs need new labels. It
 // writes no blobs itself: they can number millions, and this transaction locks
@@ -442,21 +491,13 @@ func (s *Service) syncBlobListClaims(ctx context.Context, claims []Claim) (blobL
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	previous := make([]Claim, 0, len(claims))
-	if err := tx.SelectContext(ctx, &previous, `
-		SELECT chain_id, source, address, entity_id, name, category, role, confidence, status, valid_from_block, valid_to_block
-		FROM blob_attribution_claims
-		WHERE chain_id = $1 AND source = $2
-	`, s.networkID, blobListSource); err != nil {
-		return stats, fmt.Errorf("failed to load previous blob-list claims: %w", err)
+	previous, err := queryBlobListClaims(ctx, tx, s.networkID)
+	if err != nil {
+		return stats, err
 	}
-
-	if err := tx.GetContext(ctx, &stats.CurrentBlock, `
-		SELECT COALESCE(MAX(block_number), -1)
-		FROM blobs
-		WHERE chain_id = $1 AND block_number >= 0
-	`, s.networkID); err != nil {
-		return stats, fmt.Errorf("failed to load latest attribution block: %w", err)
+	stats.CurrentBlock, err = queryAttributionHead(ctx, tx, s.networkID)
+	if err != nil {
+		return stats, err
 	}
 
 	if _, err := tx.ExecContext(ctx, `
