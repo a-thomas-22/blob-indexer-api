@@ -138,10 +138,11 @@ func TestRefreshBlobList_SyncsClaimsAndReattributesExistingBlobs(t *testing.T) {
 	expectQueueRelabels(mock, nil, testBlobListAddress)
 	mock.ExpectCommit()
 	expectPendingRelabels(mock, testBlobListAddress)
+	expectRelabelMempool(mock, 1, []string{testBlobListAddress}, []string{"Base"})
 	expectSenders(mock, testBlobListAddress, testBlobListAddress)
 	expectRelabelPage(mock, testBlobListAddress, relabelPageRows{updated: 2, last: true},
 		[]string{"Base"}, []int64{100}, []int64{math.MaxInt64})
-	expectFinishRelabel(mock, testBlobListAddress, "Base", 1)
+	expectDequeueRelabel(mock, testBlobListAddress)
 
 	if err := svc.RefreshBlobList(context.TODO()); err != nil {
 		t.Fatalf("RefreshBlobList() error = %v", err)

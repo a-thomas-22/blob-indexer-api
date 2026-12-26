@@ -72,33 +72,36 @@ func expectRelabelPage(mock sqlmock.Sqlmock, sender string, page relabelPageRows
 	mock.ExpectBegin()
 	mock.ExpectExec("SET LOCAL blob_indexer.relabeling").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("WITH page AS").
-		WithArgs(1, sender, sqlmock.AnyArg(), sqlmock.AnyArg()).
+		WithArgs(1, sender, sqlmock.AnyArg(), sqlmock.AnyArg(), relabelPageSpan).
 		WillReturnRows(boundsRow(page.last))
 	mock.ExpectExec("UPDATE blobs b").
 		WithArgs(1, sender, sqlmock.AnyArg(), through, pq.Array(names), pq.Array(from), pq.Array(to)).
 		WillReturnResult(sqlmock.NewResult(0, page.updated))
 	mock.ExpectExec("SELECT blob_chart_rollups_refresh").
-		WithArgs(1, sender, sqlmock.AnyArg(), through, sqlmock.AnyArg()).
+		WithArgs(1, sender, sqlmock.AnyArg(), through, sqlmock.AnyArg(), page.updated > 0).
 		WillReturnResult(sqlmock.NewResult(0, 3))
 	if page.last {
 		mock.ExpectExec("UPDATE blob_user_stats").
-			WithArgs(1, sender, len(names) > 0).
+			WithArgs(1, sender, pq.Array(from), pq.Array(to)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	mock.ExpectCommit()
 }
 
-func expectFinishRelabel(mock sqlmock.Sqlmock, address, name string, pending int64) {
+func expectRelabelMempool(mock sqlmock.Sqlmock, updated int64, addresses, names []string) {
 	mock.ExpectBegin()
-	mock.ExpectQuery("FROM indexed_blocks").WithArgs(1).
-		WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(200))
+	mock.ExpectQuery("FROM indexed_blocks").WithArgs(1, models.MetadataCurrentChainHead).
+		WillReturnRows(sqlmock.NewRows([]string{"head"}).AddRow(200))
 	mock.ExpectExec("UPDATE mempool_blobs").
-		WithArgs(name, 1, address).
-		WillReturnResult(sqlmock.NewResult(0, pending))
+		WithArgs(1, pq.Array(addresses), pq.Array(names)).
+		WillReturnResult(sqlmock.NewResult(0, updated))
+	mock.ExpectCommit()
+}
+
+func expectDequeueRelabel(mock sqlmock.Sqlmock, address string) {
 	mock.ExpectExec("UPDATE indexer_metadata").
 		WithArgs(1, models.MetadataBlobListRelabelPending, address).
 		WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
 }
 
 func TestLabelWindowsMatchLiveLabels(t *testing.T) {
@@ -228,11 +231,12 @@ func TestRelabelPending(t *testing.T) {
 		})
 		names, from := []string{"Base"}, []int64{0}
 		expectPendingRelabels(mock, testBlobListAddress)
+		expectRelabelMempool(mock, 0, []string{testBlobListAddress}, []string{"Base"})
 		expectSenders(mock, testBlobListAddress, "0xSender")
 		expectRelabelPage(mock, "0xSender", relabelPageRows{updated: 3}, names, from, openWindow)
 		expectRelabelPage(mock, "0xSender", relabelPageRows{}, names, from, openWindow)
 		expectRelabelPage(mock, "0xSender", relabelPageRows{updated: 1, last: true}, names, from, openWindow)
-		expectFinishRelabel(mock, testBlobListAddress, "Base", 0)
+		expectDequeueRelabel(mock, testBlobListAddress)
 
 		if err := svc.relabelPending(ctx); err != nil {
 			t.Fatalf("relabelPending() error = %v", err)
@@ -249,9 +253,10 @@ func TestRelabelPending(t *testing.T) {
 		svc, mock := newMockService(t)
 		svc.setClaims(nil)
 		expectPendingRelabels(mock, testBlobListAddress, secondTestAddress)
+		expectRelabelMempool(mock, 0, []string{testBlobListAddress, secondTestAddress}, []string{"", ""})
 		mock.ExpectQuery("SELECT from_address").WithArgs(1, testBlobListAddress).WillReturnError(assertiveError("boom"))
 		expectSenders(mock, secondTestAddress)
-		expectFinishRelabel(mock, secondTestAddress, "", 0)
+		expectDequeueRelabel(mock, secondTestAddress)
 		if err := svc.relabelPending(ctx); err == nil {
 			t.Fatal("expected the failure to be reported")
 		}
@@ -265,8 +270,16 @@ func TestRelabelPending(t *testing.T) {
 		svc.relabelBatchRows, svc.relabelPause = 2, time.Hour
 		svc.setClaims(nil)
 		canceled, cancel := context.WithCancel(ctx)
-		svc.UseWriteLock(func() func() { return cancel })
+		locks := 0
+		svc.UseWriteLock(func() func() {
+			locks++
+			if locks == 2 {
+				return cancel
+			}
+			return func() {}
+		})
 		expectPendingRelabels(mock, testBlobListAddress)
+		expectRelabelMempool(mock, 0, []string{testBlobListAddress}, []string{""})
 		expectSenders(mock, testBlobListAddress, "0xSender")
 		expectRelabelPage(mock, "0xSender", relabelPageRows{updated: 2}, []string{}, []int64{}, []int64{})
 		if err := svc.relabelPending(canceled); !errors.Is(err, context.Canceled) {
@@ -303,9 +316,8 @@ func TestRelabelPage_Errors(t *testing.T) {
 	})
 }
 
-func TestFinishRelabel_Errors(t *testing.T) {
+func TestRelabelMempool_Errors(t *testing.T) {
 	boom := assertiveError("boom")
-	ok := sqlmock.NewResult(0, 0)
 	steps := []func(m sqlmock.Sqlmock, fail bool){
 		func(m sqlmock.Sqlmock, fail bool) {
 			if e := m.ExpectBegin(); fail {
@@ -316,15 +328,14 @@ func TestFinishRelabel_Errors(t *testing.T) {
 			if e := m.ExpectQuery("FROM indexed_blocks"); fail {
 				e.WillReturnError(boom)
 			} else {
-				e.WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(5))
+				e.WillReturnRows(sqlmock.NewRows([]string{"head"}).AddRow(5))
 			}
 		},
-		expectExecOrFail("UPDATE mempool_blobs", ok, boom),
-		expectExecOrFail("UPDATE indexer_metadata", ok, boom),
+		expectExecOrFail("UPDATE mempool_blobs", sqlmock.NewResult(0, 0), boom),
 		func(m sqlmock.Sqlmock, _ bool) { m.ExpectCommit().WillReturnError(boom) },
 	}
 	assertEachStepFails(t, steps, boom, func(svc *Service) error {
-		_, err := svc.finishRelabel(context.Background(), testBlobListAddress)
+		_, err := svc.relabelMempool(context.Background(), []string{testBlobListAddress})
 		return err
 	})
 }
@@ -360,14 +371,63 @@ func assertEachStepFails(t *testing.T, steps []func(sqlmock.Sqlmock, bool), want
 	}
 }
 
-func TestFinishRelabel_LeavesPendingNamesWithoutAHead(t *testing.T) {
+func TestRelabelAddress_RetriesDequeueOnDeadlock(t *testing.T) {
+	svc, mock := newMockService(t)
+	expectSenders(mock, testBlobListAddress)
+	mock.ExpectExec("UPDATE indexer_metadata").WillReturnError(&pq.Error{Code: "40P01"})
+	expectDequeueRelabel(mock, testBlobListAddress)
+	if _, err := svc.relabelAddress(context.Background(), testBlobListAddress); err != nil {
+		t.Fatalf("relabelAddress() error = %v; a deadlock must not restart the walk", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+func TestRelabelMempool_KeepsNamesWithoutAHead(t *testing.T) {
 	svc, mock := newMockService(t)
 	mock.ExpectBegin()
-	mock.ExpectQuery("FROM indexed_blocks").WillReturnRows(sqlmock.NewRows([]string{"max"}).AddRow(-1))
-	mock.ExpectExec("UPDATE indexer_metadata").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit()
-	if _, err := svc.finishRelabel(context.Background(), testBlobListAddress); err != nil {
-		t.Fatalf("finishRelabel() error = %v", err)
+	mock.ExpectQuery("FROM indexed_blocks").WillReturnRows(sqlmock.NewRows([]string{"head"}).AddRow(-1))
+	mock.ExpectRollback()
+	if _, err := svc.relabelMempool(context.Background(), []string{testBlobListAddress}); err != nil {
+		t.Fatalf("relabelMempool() error = %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
+	}
+}
+
+// A failed relabel must be retried without waiting for the next fetch, or at
+// all when there is none.
+func TestStartBlobListRefresh_RetriesFailedRelabel(t *testing.T) {
+	for name, interval := range map[string]time.Duration{"with interval": time.Hour, "without interval": 0} {
+		t.Run(name, func(t *testing.T) {
+			svc, mock := newMockService(t)
+			svc.ConfigureBlobList(BlobListConfig{Enabled: true, RefreshInterval: interval})
+			svc.relabelRetry = time.Millisecond
+			svc.setClaims(nil)
+			mock.ExpectQuery("SELECT jsonb_array_elements_text").WillReturnError(assertiveError("boom"))
+			expectPendingRelabels(mock, testBlobListAddress)
+			expectRelabelMempool(mock, 0, []string{testBlobListAddress}, []string{""})
+			expectSenders(mock, testBlobListAddress)
+			expectDequeueRelabel(mock, testBlobListAddress)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			svc.startBlobListRefresh(ctx)
+			deadline := time.Now().Add(5 * time.Second)
+			for mock.ExpectationsWereMet() != nil && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			svc.Wait()
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatalf("relabel not retried: %v", err)
+			}
+			if svc.refreshing {
+				t.Fatal("still marked as running after it stopped")
+			}
+		})
 	}
 }
 
@@ -416,12 +476,13 @@ func TestInitialize_RelabelsInBackground(t *testing.T) {
 
 	svc, mock := newMockService(t)
 	svc.ConfigureBlobList(BlobListConfig{Enabled: true, BaseURL: server.URL, RequestTimeout: time.Second})
-	// Publishing the stored and the fetched claims takes the lock twice.
+	// Publishing the stored and the fetched claims takes the lock twice, the
+	// pending blobs once. The fourth is the first page.
 	locks := 0
 	waiting, release := make(chan struct{}), make(chan struct{})
 	svc.UseWriteLock(func() func() {
 		locks++
-		if locks == 3 {
+		if locks == 4 {
 			close(waiting)
 			<-release
 		}
@@ -434,8 +495,10 @@ func TestInitialize_RelabelsInBackground(t *testing.T) {
 	mock.ExpectExec("DELETE FROM blob_attribution_claims").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectCommit()
 	expectPendingRelabels(mock, testBlobListAddress)
-	expectSenders(mock, testBlobListAddress)
-	expectFinishRelabel(mock, testBlobListAddress, "", 0)
+	expectRelabelMempool(mock, 0, []string{testBlobListAddress}, []string{""})
+	expectSenders(mock, testBlobListAddress, "0xSender")
+	expectRelabelPage(mock, "0xSender", relabelPageRows{updated: 1, last: true}, []string{}, []int64{}, []int64{})
+	expectDequeueRelabel(mock, testBlobListAddress)
 
 	if err := svc.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize() error = %v", err)
@@ -465,8 +528,9 @@ func TestInitialize_FallsBackToStoredClaims(t *testing.T) {
 			svc.ConfigureBlobList(BlobListConfig{Enabled: true, BaseURL: server.URL, RequestTimeout: time.Second})
 			expectStoredClaims(mock, 200, "Base")
 			expectPendingRelabels(mock, testBlobListAddress)
+			expectRelabelMempool(mock, 0, []string{testBlobListAddress}, []string{"Base"})
 			expectSenders(mock, testBlobListAddress)
-			expectFinishRelabel(mock, testBlobListAddress, "Base", 0)
+			expectDequeueRelabel(mock, testBlobListAddress)
 
 			if err := svc.Initialize(context.Background()); err != nil {
 				t.Fatalf("Initialize() error = %v", err)
@@ -481,16 +545,13 @@ func TestInitialize_FallsBackToStoredClaims(t *testing.T) {
 		})
 	}
 
-	t.Run("nothing loads", func(t *testing.T) {
+	t.Run("database unreadable", func(t *testing.T) {
 		svc, mock := newMockService(t)
 		svc.ConfigureBlobList(BlobListConfig{Enabled: true, BaseURL: "http://127.0.0.1:0", RequestTimeout: time.Second})
-		mock.ExpectQuery("SELECT chain_id, source, address").WillReturnError(assertiveError("boom"))
-		if err := svc.Initialize(context.Background()); err != nil {
-			t.Fatalf("Initialize() error = %v", err)
-		}
-		svc.Wait()
-		if svc.claimsLoaded {
-			t.Fatal("claims must not count as loaded")
+		boom := assertiveError("boom")
+		mock.ExpectQuery("SELECT chain_id, source, address").WillReturnError(boom)
+		if err := svc.Initialize(context.Background()); !errors.Is(err, boom) {
+			t.Fatalf("Initialize() error = %v; indexing must not start without claims", err)
 		}
 	})
 

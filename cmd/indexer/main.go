@@ -81,8 +81,9 @@ func run() int {
 			logger.Error("Indexer failed to start",
 				zap.String("network", network.Name),
 				zap.Error(err))
-			for _, started := range indexers[:len(indexers)-1] {
-				started.Stop()
+			// The failed one too: Start can fail after it began background work.
+			for _, created := range indexers {
+				created.Stop()
 			}
 			return 1
 		}

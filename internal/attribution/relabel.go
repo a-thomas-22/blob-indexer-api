@@ -22,8 +22,14 @@ const (
 	// Each row rewrites every blobs index while the page holds the lock live
 	// block inserts wait for, so it stays small.
 	defaultRelabelBatchRows = 250
+	// relabelPageSpan caps how much time one page covers. Every hour, 6 hours
+	// and day in it is refreshed under the lock, which for a sender with a blob
+	// a day would otherwise be hundreds of them.
+	relabelPageSpan = "7 days"
 	// defaultRelabelPause is the gap between pages that wrote something.
 	defaultRelabelPause = 250 * time.Millisecond
+	// defaultRelabelRetry is how soon a failed relabel is tried again.
+	defaultRelabelRetry = time.Minute
 
 	deadlockAttempts = 3
 	deadlockBackoff  = 100 * time.Millisecond
@@ -111,10 +117,17 @@ func (s *Service) relabelPending(ctx context.Context) error {
 	began := time.Now()
 	var total relabelStats
 	var failures []error
+	// Pending blobs first: there are few, they are what the site shows live,
+	// and a block that skips one keeps a copy of its label.
+	if err := retryOnDeadlock(ctx, func() (err error) {
+		total.Pending, err = s.relabelMempool(ctx, addresses)
+		return err
+	}); err != nil {
+		return err
+	}
 	for _, address := range addresses {
-		stats, err := s.relabelAddress(ctx, address)
-		total.Blobs += stats.Blobs
-		total.Pending += stats.Pending
+		blobs, err := s.relabelAddress(ctx, address)
+		total.Blobs += blobs
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -126,7 +139,7 @@ func (s *Service) relabelPending(ctx context.Context) error {
 		logger.Info("Relabeled address",
 			zap.Int("chain_id", s.networkID),
 			zap.String("address", address),
-			zap.Int64("blobs", stats.Blobs),
+			zap.Int64("blobs", blobs),
 			zap.Int("addresses_done", total.Addresses),
 			zap.Int("addresses_total", len(addresses)))
 	}
@@ -134,15 +147,15 @@ func (s *Service) relabelPending(ctx context.Context) error {
 	logger.Info("Relabel pass finished",
 		zap.Int("chain_id", s.networkID),
 		zap.Int("addresses_done", total.Addresses),
-		zap.Int("addresses_failed", len(failures)),
+		zap.Int("addresses_failed", len(addresses)-total.Addresses),
 		zap.Int64("blobs_relabeled", total.Blobs),
 		zap.Int64("pending_relabeled", total.Pending),
 		zap.Duration("took", time.Since(began)))
 	return errors.Join(failures...)
 }
 
-func (s *Service) relabelAddress(ctx context.Context, address string) (relabelStats, error) {
-	var stats relabelStats
+func (s *Service) relabelAddress(ctx context.Context, address string) (int64, error) {
+	var relabeled int64
 
 	s.claimsMu.RLock()
 	windows := labelWindows(s.claimsByAddr[address])
@@ -158,23 +171,19 @@ func (s *Service) relabelAddress(ctx context.Context, address string) (relabelSt
 		WHERE chain_id = $1 AND LOWER(from_address) = $2
 		ORDER BY from_address
 	`, s.networkID, address); err != nil {
-		return stats, fmt.Errorf("failed to list sender spellings: %w", err)
+		return 0, fmt.Errorf("failed to list sender spellings: %w", err)
 	}
 
 	for _, sender := range senders {
-		relabeled, err := s.relabelSender(ctx, sender, windows)
-		stats.Blobs += relabeled
+		blobs, err := s.relabelSender(ctx, sender, windows)
+		relabeled += blobs
 		if err != nil {
-			return stats, err
+			return relabeled, err
 		}
 	}
-
-	err := retryOnDeadlock(ctx, func() error {
-		pending, err := s.finishRelabel(ctx, address)
-		stats.Pending = pending
-		return err
+	return relabeled, retryOnDeadlock(ctx, func() error {
+		return s.dequeueRelabel(ctx, address)
 	})
-	return stats, err
 }
 
 // relabelSender walks one sender's blobs oldest first, a page per transaction.
@@ -182,6 +191,7 @@ func (s *Service) relabelSender(ctx context.Context, sender string, windows []la
 	var relabeled int64
 	var after time.Time
 	for {
+		began := time.Now()
 		var page relabeledPage
 		err := retryOnDeadlock(ctx, func() (err error) {
 			page, err = s.relabelPage(ctx, sender, windows, after)
@@ -195,13 +205,17 @@ func (s *Service) relabelSender(ctx context.Context, sender string, windows []la
 			return relabeled, nil
 		}
 		after = page.through
+		// A page with nothing to change is cheap but not free. Resting as long
+		// as it took keeps a long already-labeled history from holding the lock
+		// back to back.
+		pause := s.relabelPause
 		if page.updated == 0 {
-			continue
+			pause = min(pause, time.Since(began))
 		}
 		select {
 		case <-ctx.Done():
 			return relabeled, ctx.Err()
-		case <-time.After(s.relabelPause):
+		case <-time.After(pause):
 		}
 	}
 }
@@ -241,6 +255,13 @@ func (s *Service) relabelPage(ctx context.Context, sender string, windows []labe
 				SELECT timestamp
 				FROM blobs
 				WHERE chain_id = $1 AND from_address = $2 AND timestamp > $3::timestamp
+					AND timestamp <= $5::interval + (
+						SELECT timestamp
+						FROM blobs
+						WHERE chain_id = $1 AND from_address = $2 AND timestamp > $3::timestamp
+						ORDER BY timestamp
+						LIMIT 1
+					)
 				ORDER BY timestamp
 				LIMIT $4
 			) rows
@@ -255,7 +276,7 @@ func (s *Service) relabelPage(ctx context.Context, sender string, windows []labe
 				LIMIT 1
 			) AS next
 		FROM page
-	`, s.networkID, sender, after, s.relabelBatchRows); err != nil {
+	`, s.networkID, sender, after, s.relabelBatchRows, relabelPageSpan); err != nil {
 		return relabeledPage{}, fmt.Errorf("failed to find the next relabel page: %w", err)
 	}
 
@@ -265,12 +286,12 @@ func (s *Service) relabelPage(ctx context.Context, sender string, windows []labe
 		if err != nil {
 			return relabeledPage{}, err
 		}
-		if err := s.relabelRollups(ctx, tx, sender, after, page.through, bounds.Next); err != nil {
+		if err := s.relabelRollups(ctx, tx, sender, after, page, bounds.Next); err != nil {
 			return relabeledPage{}, err
 		}
 	}
 	if page.last {
-		if err := s.relabelUserStats(ctx, tx, sender, len(windows) > 0); err != nil {
+		if err := s.relabelUserStats(ctx, tx, sender, windows); err != nil {
 			return relabeledPage{}, err
 		}
 	}
@@ -326,12 +347,15 @@ func (s *Service) relabelBlobs(ctx context.Context, tx *sqlx.Tx, sender string, 
 
 // relabelRollups refreshes the chart buckets whose last row is in the page. A
 // bucket that continues into the next page waits for it, so each is read once
-// however many pages it spans. It runs even when no blob changed: an earlier
-// interrupted walk can have relabeled a bucket's rows without reaching its end.
+// however many pages it spans.
+//
+// A page that changed nothing still checks its buckets, because an earlier
+// interrupted walk can have relabeled a bucket's rows without reaching its end,
+// but only rewrites those whose label is wrong.
 //
 // It goes through the per-bucket function rather than one joined UPDATE, which
 // Postgres plans as a scan of every rollup the sender has.
-func (s *Service) relabelRollups(ctx context.Context, tx *sqlx.Tx, sender string, after, through time.Time, next sql.NullTime) error {
+func (s *Service) relabelRollups(ctx context.Context, tx *sqlx.Tx, sender string, after time.Time, page relabeledPage, next sql.NullTime) error {
 	if _, err := tx.ExecContext(ctx, `
 		SELECT blob_chart_rollups_refresh($1, bucket.bucket_seconds, bucket.bucket_start, $2)
 		FROM (
@@ -343,9 +367,29 @@ func (s *Service) relabelRollups(ctx context.Context, tx *sqlx.Tx, sender string
 				AND p.timestamp > $3::timestamp
 				AND p.timestamp <= $4::timestamp
 		) bucket
-		WHERE $5::timestamp IS NULL
-			OR bucket.bucket_start < chart_rollup_bucket_start($5::timestamp, bucket.bucket_seconds)
-	`, s.networkID, sender, after, through, next); err != nil {
+		WHERE (
+				$5::timestamp IS NULL
+				OR bucket.bucket_start < chart_rollup_bucket_start($5::timestamp, bucket.bucket_seconds)
+			)
+			AND (
+				$6::boolean
+				OR (
+					SELECT r.user_attribution
+					FROM blob_chart_rollups r
+					WHERE r.chain_id = $1
+						AND r.bucket_seconds = bucket.bucket_seconds
+						AND r.bucket_start = bucket.bucket_start
+						AND r.from_address = $2
+				) IS DISTINCT FROM (
+					SELECT COALESCE(MAX(BTRIM(b.user_attribution)), '')
+					FROM blobs b
+					WHERE b.chain_id = $1
+						AND b.from_address = $2
+						AND b.timestamp >= bucket.bucket_start
+						AND b.timestamp < bucket.bucket_start + bucket.bucket_seconds * INTERVAL '1 second'
+				)
+			)
+	`, s.networkID, sender, after, page.through, next, page.updated > 0); err != nil {
 		return fmt.Errorf("failed to refresh chart rollups: %w", err)
 	}
 	return nil
@@ -353,75 +397,111 @@ func (s *Service) relabelRollups(ctx context.Context, tx *sqlx.Tx, sender string
 
 // relabelUserStats gives the sender its newest label. It reads the blobs again
 // rather than trusting the walk, because a reindex can fill in rows behind it.
-func (s *Service) relabelUserStats(ctx context.Context, tx *sqlx.Tx, sender string, canHaveLabel bool) error {
+// It looks inside each claim's blocks separately, where the newest blob always
+// has a label: the blobs after or between claims have none and can be millions.
+func (s *Service) relabelUserStats(ctx context.Context, tx *sqlx.Tx, sender string, windows []labelWindow) error {
+	fromBlocks := make([]int64, len(windows))
+	toBlocks := make([]int64, len(windows))
+	for i, window := range windows {
+		fromBlocks[i], toBlocks[i] = max(window.fromBlock, 0), window.toBlock
+	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE blob_user_stats u
 		SET user_attribution = newest.label, updated_at = NOW()
 		FROM (
 			SELECT COALESCE((
-				SELECT BTRIM(b.user_attribution)
-				FROM blobs b
-				WHERE $3::boolean
-					AND b.chain_id = $1
-					AND b.from_address = $2
-					AND NULLIF(BTRIM(b.user_attribution), '') IS NOT NULL
-				ORDER BY b.timestamp DESC
+				SELECT claimed.label
+				FROM unnest($3::bigint[], $4::bigint[]) AS w(from_block, to_block)
+				CROSS JOIN LATERAL (
+					SELECT BTRIM(b.user_attribution) AS label, b.timestamp
+					FROM blobs b
+					WHERE b.chain_id = $1
+						AND b.from_address = $2
+						AND b.timestamp >= (
+							SELECT timestamp FROM blobs
+							WHERE chain_id = $1 AND block_number >= w.from_block
+							ORDER BY block_number
+							LIMIT 1
+						)
+						AND b.timestamp <= (
+							SELECT timestamp FROM blobs
+							WHERE chain_id = $1 AND block_number >= 0 AND block_number <= w.to_block
+							ORDER BY block_number DESC
+							LIMIT 1
+						)
+						AND NULLIF(BTRIM(b.user_attribution), '') IS NOT NULL
+					ORDER BY b.timestamp DESC
+					LIMIT 1
+				) claimed
+				ORDER BY claimed.timestamp DESC
 				LIMIT 1
 			), '') AS label
 		) newest
 		WHERE u.chain_id = $1 AND u.from_address = $2 AND u.user_attribution <> newest.label
-	`, s.networkID, sender, canHaveLabel); err != nil {
+	`, s.networkID, sender, pq.Array(fromBlocks), pq.Array(toBlocks)); err != nil {
 		return fmt.Errorf("failed to set the sender's current label: %w", err)
 	}
 	return nil
 }
 
-// finishRelabel relabels an address's pending blobs with its current name and
-// takes the address off the queue.
-func (s *Service) finishRelabel(ctx context.Context, address string) (int64, error) {
+// relabelMempool gives the addresses' pending blobs the names they have at the
+// head of the chain, which is where insertPendingBlobs looks them up.
+func (s *Service) relabelMempool(ctx context.Context, addresses []string) (int64, error) {
 	defer s.lockWrites()()
 
 	tx, err := s.db.BeginTxx(ctx, nil)
 	if err != nil {
-		return 0, fmt.Errorf("failed to begin relabel completion: %w", err)
+		return 0, fmt.Errorf("failed to begin pending relabel: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// A claim can start or end while the walk runs, so the name is looked up at
-	// the head as it is now. With nothing indexed there is no head to ask about.
+	// The node's head as last seen, or the indexed one if that is ahead. With
+	// neither, nothing is known about the chain and the names stay.
 	var head int64
 	if err := tx.GetContext(ctx, &head, `
-		SELECT COALESCE(MAX(block_number), -1) FROM indexed_blocks WHERE chain_id = $1
-	`, s.networkID); err != nil {
-		return 0, fmt.Errorf("failed to load the indexed head: %w", err)
+		SELECT GREATEST(
+			(SELECT value::bigint FROM indexer_metadata WHERE chain_id = $1 AND key = $2),
+			(SELECT MAX(block_number) FROM indexed_blocks WHERE chain_id = $1),
+			-1
+		)
+	`, s.networkID, models.MetadataCurrentChainHead); err != nil {
+		return 0, fmt.Errorf("failed to load the chain head: %w", err)
 	}
-	var pending int64
-	if head >= 0 {
-		res, err := tx.ExecContext(ctx, `
-			UPDATE mempool_blobs
-			SET user_attribution = $1
-			WHERE chain_id = $2
-				AND LOWER(from_address) = $3
-				AND COALESCE(user_attribution, '') <> $1
-		`, s.GetUserAttributionForBlock(address, head), s.networkID, address)
-		if err != nil {
-			return 0, fmt.Errorf("failed to relabel pending blobs: %w", err)
-		}
-		pending = rowsAffected(res)
+	if head < 0 {
+		return 0, nil
 	}
 
-	if _, err := tx.ExecContext(ctx, `
+	names := make([]string, len(addresses))
+	for i, address := range addresses {
+		names[i] = s.GetUserAttributionForBlock(address, head)
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE mempool_blobs m
+		SET user_attribution = queued.name
+		FROM unnest($2::text[], $3::text[]) AS queued(address, name)
+		WHERE m.chain_id = $1
+			AND LOWER(m.from_address) = queued.address
+			AND COALESCE(m.user_attribution, '') <> queued.name
+	`, s.networkID, pq.Array(addresses), pq.Array(names))
+	if err != nil {
+		return 0, fmt.Errorf("failed to relabel pending blobs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("failed to commit pending relabel: %w", err)
+	}
+	return rowsAffected(res), nil
+}
+
+// dequeueRelabel takes an address whose blobs are all relabeled off the queue.
+func (s *Service) dequeueRelabel(ctx context.Context, address string) error {
+	if _, err := s.db.ExecContext(ctx, `
 		UPDATE indexer_metadata
 		SET value = (value::jsonb - $3::text)::text
 		WHERE chain_id = $1 AND key = $2
 	`, s.networkID, models.MetadataBlobListRelabelPending, address); err != nil {
-		return 0, fmt.Errorf("failed to dequeue the address: %w", err)
+		return fmt.Errorf("failed to dequeue the address: %w", err)
 	}
-
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("failed to commit relabel completion: %w", err)
-	}
-	return pending, nil
+	return nil
 }
 
 // loadPendingRelabels reads the addresses whose stored labels may not match
