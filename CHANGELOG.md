@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.23.1](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.23.0...blob-indexer-api-v0.23.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **indexer:** make batched relabeling cheaper and close its races ([#385](https://github.com/a-thomas-22/blob-indexer-api/issues/385)) ([34b502e](https://github.com/a-thomas-22/blob-indexer-api/commit/34b502e722f1500e5862c8124226618eb0c9c921))
+* **indexer:** relabel blobs in small transactions when attributions change ([#383](https://github.com/a-thomas-22/blob-indexer-api/issues/383)) ([f7720a9](https://github.com/a-thomas-22/blob-indexer-api/commit/f7720a9fcbf8b239b8101b4eed9e3b1a5ce075db))
+
 ## [0.23.0](https://github.com/a-thomas-22/blob-indexer-api/compare/blob-indexer-api-v0.22.0...blob-indexer-api-v0.23.0) (2026-12-24)
 
 
