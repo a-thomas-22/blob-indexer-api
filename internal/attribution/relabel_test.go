@@ -81,12 +81,8 @@ func expectRelabelPage(mock sqlmock.Sqlmock, sender string, page relabelPageRows
 		WithArgs(1, sender, sqlmock.AnyArg(), through, sqlmock.AnyArg(), page.updated > 0).
 		WillReturnResult(sqlmock.NewResult(0, 3))
 	if page.last {
-		fromBlock, toBlock := int64(math.MaxInt64), int64(-1)
-		if len(names) > 0 {
-			fromBlock, toBlock = slices.Min(from), slices.Max(to)
-		}
 		mock.ExpectExec("UPDATE blob_user_stats").
-			WithArgs(1, sender, fromBlock, toBlock).
+			WithArgs(1, sender, pq.Array(from), pq.Array(to)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	mock.ExpectCommit()
@@ -372,6 +368,19 @@ func assertEachStepFails(t *testing.T, steps []func(sqlmock.Sqlmock, bool), want
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Errorf("step %d: %v", failing, err)
 		}
+	}
+}
+
+func TestRelabelAddress_RetriesDequeueOnDeadlock(t *testing.T) {
+	svc, mock := newMockService(t)
+	expectSenders(mock, testBlobListAddress)
+	mock.ExpectExec("UPDATE indexer_metadata").WillReturnError(&pq.Error{Code: "40P01"})
+	expectDequeueRelabel(mock, testBlobListAddress)
+	if _, err := svc.relabelAddress(context.Background(), testBlobListAddress); err != nil {
+		t.Fatalf("relabelAddress() error = %v; a deadlock must not restart the walk", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet expectations: %v", err)
 	}
 }
 

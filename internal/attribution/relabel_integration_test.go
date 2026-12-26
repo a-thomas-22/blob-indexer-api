@@ -461,9 +461,46 @@ func TestRelabel_LabelsPendingBlobsFirst(t *testing.T) {
 	if err := applyClaims(ctx, svc, []Claim{relabelClaim("Rollup", 30, nil)}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("interrupted relabel error = %v, want context.Canceled", err)
 	}
-	var label string
-	if err := conn.Get(&label, "SELECT user_attribution FROM mempool_blobs"); err != nil || label != "Rollup" {
-		t.Fatalf("pending blob label = %q (err %v), want Rollup", label, err)
+	assertPendingLabel := func(want string) {
+		t.Helper()
+		var label string
+		if err := conn.Get(&label, "SELECT user_attribution FROM mempool_blobs"); err != nil || label != want {
+			t.Fatalf("pending blob label = %q (err %v), want %q", label, err, want)
+		}
+	}
+	assertPendingLabel("Rollup")
+
+	// A head saved before a long stop is behind the blocks indexed since.
+	mustExec(t, conn, "UPDATE indexer_metadata SET value = '10' WHERE key = 'current_chain_head'")
+	mustExec(t, conn, "INSERT INTO indexed_blocks (chain_id, block_number, block_hash, parent_hash) VALUES (1, 50, '0xh50', '0xp50')")
+	resumed := relabelTestService(conn, 5)
+	if err := applyClaims(context.Background(), resumed, []Claim{relabelClaim("Renamed", 45, nil)}); err != nil {
+		t.Fatalf("relabel: %v", err)
+	}
+	assertPendingLabel("Renamed")
+}
+
+// TestRelabel_LeavesCorrectRollupsAlone walks a sender that is already right.
+func TestRelabel_LeavesCorrectRollupsAlone(t *testing.T) {
+	conn := relabelTestDB(t)
+	seedSenderBlocks(t, conn, relabelSenderAddress, "", 1, 60, 2)
+	svc := relabelTestService(conn, 10)
+	if err := applyClaims(context.Background(), svc, []Claim{relabelClaim("Rollup", 0, nil)}); err != nil {
+		t.Fatalf("relabel: %v", err)
+	}
+	const versions = "SELECT STRING_AGG(xmin::text, ',' ORDER BY bucket_seconds, bucket_start) FROM blob_chart_rollups"
+	var before, after string
+	if err := conn.Get(&before, versions); err != nil {
+		t.Fatalf("read row versions: %v", err)
+	}
+	if _, err := svc.relabelSender(context.Background(), relabelSenderAddress, labelWindows([]Claim{relabelClaim("Rollup", 0, nil)})); err != nil {
+		t.Fatalf("second walk: %v", err)
+	}
+	if err := conn.Get(&after, versions); err != nil {
+		t.Fatalf("read row versions: %v", err)
+	}
+	if before != after {
+		t.Fatal("a walk with nothing to change rewrote chart rollups")
 	}
 }
 
@@ -485,6 +522,7 @@ func TestRelabel_ExpiredAndFutureClaims(t *testing.T) {
 		{"expired", []Claim{relabelClaim("Old", 5, &first)}, "Old"},
 		{"two expired", []Claim{relabelClaim("Old", 5, &first), relabelClaim("Later", 20, &second)}, "Later"},
 		{"weaker claim is newest", []Claim{relabelClaim("Old", 5, &first), weaker}, "Later"},
+		{"gap before a claim that has not started", []Claim{relabelClaim("Old", 5, &first), relabelClaim("Future", 500, nil)}, "Old"},
 		{"not started", []Claim{relabelClaim("Future", 500, nil)}, ""},
 		{"ended before the first blob", []Claim{relabelClaim("Past", 0, new(int64))}, ""},
 	} {

@@ -298,7 +298,7 @@ func (s *Service) fetchBlobListClaims(ctx context.Context, cfg BlobListConfig) (
 	for address, entries := range artifact.Addresses {
 		normalized := normalizeAddress(address)
 		for _, entry := range entries {
-			if entry.Name == "" || entry.EntityID == "" {
+			if strings.TrimSpace(entry.Name) == "" || entry.EntityID == "" {
 				continue
 			}
 			claims = append(claims, Claim{

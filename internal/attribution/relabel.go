@@ -181,7 +181,9 @@ func (s *Service) relabelAddress(ctx context.Context, address string) (int64, er
 			return relabeled, err
 		}
 	}
-	return relabeled, s.dequeueRelabel(ctx, address)
+	return relabeled, retryOnDeadlock(ctx, func() error {
+		return s.dequeueRelabel(ctx, address)
+	})
 }
 
 // relabelSender walks one sender's blobs oldest first, a page per transaction.
@@ -395,42 +397,48 @@ func (s *Service) relabelRollups(ctx context.Context, tx *sqlx.Tx, sender string
 
 // relabelUserStats gives the sender its newest label. It reads the blobs again
 // rather than trusting the walk, because a reindex can fill in rows behind it.
-// Only blobs inside the claims' block range can have a label, so it looks no
-// further: a sender still active after its claim ended can have millions.
+// It looks inside each claim's blocks separately, where the newest blob always
+// has a label: the blobs after or between claims have none and can be millions.
 func (s *Service) relabelUserStats(ctx context.Context, tx *sqlx.Tx, sender string, windows []labelWindow) error {
-	fromBlock, toBlock := int64(math.MaxInt64), int64(-1)
-	for _, window := range windows {
-		fromBlock = min(fromBlock, max(window.fromBlock, 0))
-		toBlock = max(toBlock, window.toBlock)
+	fromBlocks := make([]int64, len(windows))
+	toBlocks := make([]int64, len(windows))
+	for i, window := range windows {
+		fromBlocks[i], toBlocks[i] = max(window.fromBlock, 0), window.toBlock
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE blob_user_stats u
 		SET user_attribution = newest.label, updated_at = NOW()
 		FROM (
 			SELECT COALESCE((
-				SELECT BTRIM(b.user_attribution)
-				FROM blobs b
-				WHERE b.chain_id = $1
-					AND b.from_address = $2
-					AND b.timestamp >= (
-						SELECT timestamp FROM blobs
-						WHERE chain_id = $1 AND block_number >= $3
-						ORDER BY block_number
-						LIMIT 1
-					)
-					AND b.timestamp <= (
-						SELECT timestamp FROM blobs
-						WHERE chain_id = $1 AND block_number >= 0 AND block_number <= $4
-						ORDER BY block_number DESC
-						LIMIT 1
-					)
-					AND NULLIF(BTRIM(b.user_attribution), '') IS NOT NULL
-				ORDER BY b.timestamp DESC
+				SELECT claimed.label
+				FROM unnest($3::bigint[], $4::bigint[]) AS w(from_block, to_block)
+				CROSS JOIN LATERAL (
+					SELECT BTRIM(b.user_attribution) AS label, b.timestamp
+					FROM blobs b
+					WHERE b.chain_id = $1
+						AND b.from_address = $2
+						AND b.timestamp >= (
+							SELECT timestamp FROM blobs
+							WHERE chain_id = $1 AND block_number >= w.from_block
+							ORDER BY block_number
+							LIMIT 1
+						)
+						AND b.timestamp <= (
+							SELECT timestamp FROM blobs
+							WHERE chain_id = $1 AND block_number >= 0 AND block_number <= w.to_block
+							ORDER BY block_number DESC
+							LIMIT 1
+						)
+						AND NULLIF(BTRIM(b.user_attribution), '') IS NOT NULL
+					ORDER BY b.timestamp DESC
+					LIMIT 1
+				) claimed
+				ORDER BY claimed.timestamp DESC
 				LIMIT 1
 			), '') AS label
 		) newest
 		WHERE u.chain_id = $1 AND u.from_address = $2 AND u.user_attribution <> newest.label
-	`, s.networkID, sender, fromBlock, toBlock); err != nil {
+	`, s.networkID, sender, pq.Array(fromBlocks), pq.Array(toBlocks)); err != nil {
 		return fmt.Errorf("failed to set the sender's current label: %w", err)
 	}
 	return nil
@@ -447,11 +455,11 @@ func (s *Service) relabelMempool(ctx context.Context, addresses []string) (int64
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// The node's head as last seen, or the indexed one before that is known.
-	// With neither, nothing is known about the chain and the names stay.
+	// The node's head as last seen, or the indexed one if that is ahead. With
+	// neither, nothing is known about the chain and the names stay.
 	var head int64
 	if err := tx.GetContext(ctx, &head, `
-		SELECT COALESCE(
+		SELECT GREATEST(
 			(SELECT value::bigint FROM indexer_metadata WHERE chain_id = $1 AND key = $2),
 			(SELECT MAX(block_number) FROM indexed_blocks WHERE chain_id = $1),
 			-1
